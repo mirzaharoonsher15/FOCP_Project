@@ -13,7 +13,7 @@
 #include <ctime>    // std::time, std::localtime, std::strftime
 
 namespace {
-
+const char* const kWeekdayNames[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
 // Days in each month for a non-leap year. Index 0 is unused so that
 // kDaysInMonth[1] is January, which matches normal month numbers.
 const int DaysInMonth[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};

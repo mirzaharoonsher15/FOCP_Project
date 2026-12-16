@@ -27,4 +27,7 @@ namespace FileManager// It will group related functions together.
 
     // Convert fields into a CSV line.
     std::string makeCsvLine(const CsvRow& row);
+
+    // Make an automatic backup if the last one is 7+ days old.
+    bool weeklyBackupIfDue();
 }

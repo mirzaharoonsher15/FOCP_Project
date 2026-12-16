@@ -1,0 +1,478 @@
+#include "Analytics.h"
+#include "ConsoleUI.h"
+#include "DateUtils.h"
+#include "FileManager.h"
+#include "models.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+
+namespace ui = ConsoleUI;
+using FileManager::CsvData;
+using FileManager::CsvRow;
+
+namespace
+{
+    const std::string TXN_FILE = "data/transactions.csv";
+    const std::string BUDGET_FILE = "data/budgets.csv";
+    const std::string RULE_FILE = "data/recurring.csv";
+    const std::string CONFIG_FILE = "data/config.csv";
+
+    std::vector<Transaction> txns;
+    std::vector<CategoryBudget> budgets;
+    std::vector<RecurringRule> rules;
+    std::vector<LedgerSnapshot> history; // for undo
+    AppConfig config;
+
+    std::string today() { return DateUtils::getCurrentDate(); }
+    std::string thisMonth() { return DateUtils::getYearMonth(today()); }
+
+    std::string num(double v)
+    {
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(2) << v;
+        return os.str();
+    }
+
+    // FNV-1a hash, so the PIN is not stored as plain text (not strong security).
+    uint32_t hashPin(const std::string &pin)
+    {
+        uint32_t h = 2166136261u;
+        for (unsigned char c : pin)
+            h = (h ^ c) * 16777619u;
+        return h;
+    }
+
+    // ---------------- Loading and saving ----------------
+    void saveTxns()
+    {
+        CsvData d{{"TxnID", "Date", "Time", "Type", "Category", "PaymentMode", "Tags", "Description", "Amount"}};
+        for (const auto &t : txns)
+            d.push_back({t.txnId, t.date, t.time, txnTypeToString(t.type), t.category,
+                         t.paymentMode, t.tags, t.description, num(t.amount)});
+        FileManager::saveCsv(TXN_FILE, d);
+    }
+
+    void saveBudgets()
+    {
+        CsvData d{{"Category", "MonthlyLimit", "AlertThreshold"}};
+        for (const auto &b : budgets)
+            d.push_back({b.category, num(b.monthlyLimit), num(b.alertThreshold)});
+        FileManager::saveCsv(BUDGET_FILE, d);
+    }
+
+    void saveRules()
+    {
+        CsvData d{{"RuleID", "Title", "Category", "PaymentMode", "Amount", "BillingDay", "LastProcessedMonth"}};
+        for (const auto &r : rules)
+            d.push_back({r.ruleId, r.title, r.category, r.paymentMode, num(r.amount),
+                         std::to_string(r.billingDay), r.lastProcessedMonth});
+        FileManager::saveCsv(RULE_FILE, d);
+    }
+
+    void saveConfig()
+    {
+        FileManager::saveCsv(CONFIG_FILE, {{"Key", "Value"},
+                                           {"currency", config.currencySymbol},
+                                           {"pinEnabled", config.pinEnabled ? "1" : "0"},
+                                           {"pinHash", std::to_string(config.pinHash)},
+                                           {"sort", std::to_string(static_cast<int>(config.defaultSort))}});
+    }
+
+    // Reads a CSV file and passes each data row to "use". Bad rows are skipped,
+    // after backing up the file so the next save cannot lose them.
+    template <typename F>
+    void loadRows(const std::string &file, std::size_t columns, F use)
+    {
+        CsvData d;
+        if (!FileManager::loadCsv(file, d))
+            std::exit(1); // never continue and overwrite a file we could not read
+        int bad = 0;
+        for (std::size_t i = 1; i < d.size(); ++i) // row 0 is the header
+        {
+            try
+            {
+                if (d[i].size() < columns)
+                    ++bad;
+                else
+                    use(d[i]);
+            }
+            catch (const std::exception &)
+            {
+                ++bad;
+            }
+        }
+        if (bad > 0)
+        {
+            if (!FileManager::createBackup(file))
+                std::exit(1);
+            ui::warning("Skipped " + std::to_string(bad) + " damaged row(s) in " + file + " (backup made).");
+        }
+    }
+
+    void loadAll()
+    {
+        loadRows(TXN_FILE, 9, [](const CsvRow &r) {
+            txns.push_back({r[0], r[1], r[2], stringToTxnType(r[3]), r[4], r[5], r[6], r[7], std::stod(r[8])});
+        });
+        loadRows(BUDGET_FILE, 3, [](const CsvRow &r) {
+            budgets.push_back({r[0], std::stod(r[1]), std::stod(r[2])});
+        });
+        loadRows(RULE_FILE, 7, [](const CsvRow &r) {
+            rules.push_back({r[0], r[1], r[2], r[3], std::stod(r[4]), std::stoi(r[5]), r[6]});
+        });
+        loadRows(CONFIG_FILE, 2, [](const CsvRow &r) {
+            if (r[0] == "currency") config.currencySymbol = r[1];
+            else if (r[0] == "pinEnabled") config.pinEnabled = r[1] == "1";
+            else if (r[0] == "pinHash") config.pinHash = static_cast<uint32_t>(std::stoul(r[1]));
+            else if (r[0] == "sort")
+                config.defaultSort = static_cast<SortField>(std::max(0, std::min(5, std::stoi(r[1]))));
+        });
+    }
+
+    // ---------------- Transactions ----------------
+    std::string nextTxnId()
+    {
+        int highest = 0;
+        for (const auto &t : txns)
+            if (t.txnId.size() > 1)
+                highest = std::max(highest, std::atoi(t.txnId.c_str() + 1));
+        std::ostringstream os;
+        os << 'T' << std::setw(4) << std::setfill('0') << highest + 1;
+        return os.str();
+    }
+
+    void remember(const std::string &action)
+    {
+        history.push_back({txns, action});
+        if (history.size() > 20)
+            history.erase(history.begin());
+    }
+
+    std::string chooseMode()
+    {
+        const auto &m = config.paymentModes;
+        for (std::size_t i = 0; i < m.size(); ++i)
+            std::cout << "  " << i + 1 << ". " << m[i] << "\n";
+        return m[ui::readInt("Payment mode: ", 1, static_cast<int>(m.size())) - 1];
+    }
+
+    // Asks for every field; used by both add and edit.
+    void fillTransaction(Transaction &t)
+    {
+        t.type = ui::readInt("Type (1 = Expense, 2 = Income): ", 1, 2) == 2 ? TxnType::INCOME : TxnType::EXPENSE;
+        t.amount = ui::readAmount("Amount: ");
+        t.category = ui::readRequired("Category: ");
+        t.paymentMode = chooseMode();
+        t.date = ui::readDate("Date", t.date);
+        t.description = ui::readLine("Description: ");
+        t.tags = ui::readLine("Tags (optional): ");
+    }
+
+    void addTransaction()
+    {
+        ui::header("Add transaction");
+        Transaction t;
+        t.date = today();
+        t.time = DateUtils::getCurrentTime();
+        fillTransaction(t);
+        remember("add");
+        t.txnId = nextTxnId();
+        txns.push_back(t);
+        saveTxns();
+        ui::success("Added " + t.txnId);
+    }
+
+    void editOrDelete(bool deleting)
+    {
+        ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+        const std::string id = ui::readLine("Transaction ID (Enter to cancel): ");
+        if (id.empty())
+            return;
+        auto it = std::find_if(txns.begin(), txns.end(), [&](const Transaction &t) { return t.txnId == id; });
+        if (it == txns.end())
+        {
+            ui::error("No transaction with that ID.");
+            return;
+        }
+        if (deleting)
+        {
+            if (!ui::confirm("Delete " + id + "?"))
+                return;
+            remember("delete");
+            txns.erase(it);
+        }
+        else
+        {
+            Transaction changed = *it;
+            fillTransaction(changed);
+            remember("edit");
+            *it = changed;
+        }
+        saveTxns();
+        ui::success(deleting ? "Deleted." : "Updated.");
+    }
+
+    void search()
+    {
+        ui::header("Search / filter");
+        FilterCriteria f;
+        std::cout << "Leave a field empty to ignore it.\n";
+        f.keyword = ui::readLine("Keyword: ");
+        f.category = ui::readLine("Category: ");
+        if (ui::confirm("Filter by date range?"))
+        {
+            f.startDate = ui::readDate("From", thisMonth() + "-01");
+            f.endDate = ui::readDate("To", today());
+        }
+        ui::showTransactions(Analytics::filterTransactions(txns, f), config.currencySymbol);
+    }
+
+    // ---------------- Reports ----------------
+    void report(const std::string &month)
+    {
+        const auto list = Analytics::filterByMonth(txns, month);
+        const std::string &cur = config.currencySymbol;
+        ui::header("Summary for " + month);
+        ui::showSummary(Analytics::computeSummaryStats(list), cur);
+
+        ui::header("Spending by category");
+        for (const auto &c : Analytics::computeCategoryBreakdown(list))
+            ui::showBar(c.category, c.percentage, 100, ui::money(c.totalAmount, cur));
+
+        ui::header("Spending by payment mode");
+        for (const auto &p : Analytics::computePaymentModeBreakdown(list))
+            ui::showBar(p.paymentMode, p.percentage, 100, ui::money(p.totalAmount, cur));
+    }
+
+    void budgetMenu()
+    {
+        ui::header("Budgets");
+        ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth()), config.currencySymbol);
+        if (!ui::confirm("Set or change a budget?"))
+            return;
+        const std::string category = ui::readRequired("Category (same spelling as your expenses): ");
+        const double limit = ui::readAmount("Monthly limit: ");
+        const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100) / 100.0;
+        auto it = std::find_if(budgets.begin(), budgets.end(),
+                               [&](const CategoryBudget &b) { return b.category == category; });
+        if (it == budgets.end())
+            budgets.push_back({category, limit, alert});
+        else
+            *it = {category, limit, alert};
+        saveBudgets();
+        ui::success("Budget saved.");
+    }
+
+    // Adds this month's expense for every rule whose billing day has arrived.
+    void processRecurring()
+    {
+        const std::string date = today(), month = thisMonth();
+        const int day = std::stoi(date.substr(8, 2));
+        const int lastDay = DateUtils::daysInMonth(std::stoi(date.substr(0, 4)), std::stoi(date.substr(5, 2)));
+        bool added = false;
+        for (auto &r : rules)
+        {
+            const int due = std::min(r.billingDay, lastDay);
+            if (r.lastProcessedMonth >= month || day < due)
+                continue;
+            std::ostringstream dueDate;
+            dueDate << month << '-' << std::setw(2) << std::setfill('0') << due;
+            txns.push_back({nextTxnId(), dueDate.str(), DateUtils::getCurrentTime(), TxnType::EXPENSE,
+                            r.category, r.paymentMode, "recurring", r.title, r.amount});
+            r.lastProcessedMonth = month;
+            added = true;
+            ui::success("Recurring payment added: " + r.title);
+        }
+        if (added)
+        {
+            history.clear(); // so undo cannot erase an automatic payment
+            saveTxns();
+            saveRules();
+        }
+    }
+
+    void recurringMenu()
+    {
+        ui::header("Recurring payments");
+        for (std::size_t i = 0; i < rules.size(); ++i)
+            std::cout << i + 1 << ". " << rules[i].title << "  " << ui::money(rules[i].amount, config.currencySymbol)
+                      << "  on day " << rules[i].billingDay << "\n";
+        const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2);
+        if (choice == 1)
+        {
+            RecurringRule r;
+            int highest = 0;
+            for (const auto &x : rules)
+                if (x.ruleId.size() > 1)
+                    highest = std::max(highest, std::atoi(x.ruleId.c_str() + 1));
+            r.ruleId = "R" + std::to_string(highest + 1);
+            r.title = ui::readRequired("Title: ");
+            r.category = ui::readRequired("Category: ");
+            r.paymentMode = chooseMode();
+            r.amount = ui::readAmount("Amount: ");
+            r.billingDay = ui::readInt("Billing day (1-31): ", 1, 31);
+            rules.push_back(r);
+            saveRules();
+            processRecurring();
+        }
+        else if (choice == 2 && !rules.empty())
+        {
+            const int n = ui::readInt("Number to remove: ", 1, static_cast<int>(rules.size()));
+            rules.erase(rules.begin() + (n - 1));
+            saveRules();
+        }
+    }
+
+    void settings()
+    {
+        ui::header("Settings");
+        std::cout << "1. Set PIN\n2. Disable PIN\n3. Currency\n4. Default sort\n5. Back up transactions now\n0. Back\n";
+        const int choice = ui::readInt("Choice: ", 0, 5);
+        if (choice == 1)
+        {
+            const std::string pin = ui::readPin("New PIN (4-8 digits): ");
+            if (pin.size() < 4 || pin.size() > 8 || pin.find_first_not_of("0123456789") != std::string::npos ||
+                pin != ui::readPin("Repeat PIN: "))
+            {
+                ui::error("PIN must be 4-8 digits and both entries must match.");
+                return;
+            }
+            config.pinHash = hashPin(pin);
+            config.pinEnabled = true;
+        }
+        else if (choice == 2)
+            config.pinEnabled = false;
+        else if (choice == 3)
+            config.currencySymbol = ui::readRequired("Currency symbol: ");
+        else if (choice == 4)
+        {
+            std::cout << "1. Newest  2. Oldest  3. Highest amount  4. Lowest amount  5. Category  6. Payment mode\n";
+            config.defaultSort = static_cast<SortField>(ui::readInt("Sort: ", 1, 6) - 1);
+        }
+        else if (choice == 5)
+        {
+            if (FileManager::createBackup(TXN_FILE))
+                ui::success("Backup done.");
+            return;
+        }
+        else
+            return;
+        saveConfig();
+        ui::success("Settings saved.");
+    }
+
+    bool unlock()
+    {
+        if (!config.pinEnabled)
+            return true;
+        for (int left = 3; left > 0; --left)
+        {
+            if (hashPin(ui::readPin("Enter PIN: ")) == config.pinHash)
+                return true;
+            ui::error("Wrong PIN. Attempts left: " + std::to_string(left - 1));
+        }
+        return false;
+    }
+
+    void printHelp()
+    {
+        std::cout << "Usage: ExpenseTracker [options]\n"
+                     "  --help               Show this help\n"
+                     "  --version            Show the version\n"
+                     "  --summary [YYYY-MM]  Print a month's report and exit\n"
+                     "  --list               Print all transactions and exit\n"
+                     "  --no-color           Turn colors off\n";
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    bool color = true, list = false, summary = false;
+    std::string month;
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string a = argv[i];
+        if (a == "--help") { printHelp(); return 0; }
+        if (a == "--version") { std::cout << "ExpenseTracker 1.0\n"; return 0; }
+        if (a == "--no-color") color = false;
+        else if (a == "--list") list = true;
+        else if (a == "--summary")
+        {
+            summary = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                month = argv[++i];
+        }
+        else { std::cout << "Unknown option: " << a << "\n"; printHelp(); return 1; }
+    }
+
+    ui::init(color);
+    if (!month.empty() && !DateUtils::isValidDate(month + "-01"))
+    {
+        ui::error("Month must be YYYY-MM.");
+        return 1;
+    }
+    if (!FileManager::initializeDataFolder())
+        return 1;
+    loadAll();
+    if (!unlock())
+        return 1;
+
+    if (list || summary)
+    {
+        if (list)
+            ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+        if (summary)
+            report(month.empty() ? thisMonth() : month);
+        return 0;
+    }
+
+    FileManager::weeklyBackupIfDue();
+    processRecurring();
+
+    while (true)
+    {
+        ui::showMenu();
+        const int choice = ui::readInt("Choice: ", 0, 12);
+        switch (choice)
+        {
+        case 0: return 0;
+        case 1: addTransaction(); break;
+        case 2:
+            ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+            break;
+        case 3: search(); break;
+        case 4: editOrDelete(false); break;
+        case 5: editOrDelete(true); break;
+        case 6:
+            if (history.empty())
+                ui::warning("Nothing to undo.");
+            else
+            {
+                txns = history.back().transactions;
+                ui::success("Undid last " + history.back().actionDescription + ".");
+                history.pop_back();
+                saveTxns();
+            }
+            break;
+        case 7: report(ui::readMonth("Month", thisMonth())); break;
+        case 8: budgetMenu(); break;
+        case 9: recurringMenu(); break;
+        case 10:
+            ui::header("Month-over-month (same number of days)");
+            ui::showMoM("All expenses", Analytics::computeMoMComparison(txns, thisMonth()), config.currencySymbol);
+            for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth()))
+                ui::showMoM(c.category, c.comparison, config.currencySymbol);
+            break;
+        case 11:
+            ui::header("Unusual expenses");
+            ui::showOutliers(Analytics::detectOutliers(txns), config.currencySymbol);
+            break;
+        case 12: settings(); break;
+        }
+        ui::pause();
+    }
+}
