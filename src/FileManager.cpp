@@ -41,7 +41,7 @@ namespace {
 const std::string dataFolder = "data";
 
 // Folder that holds timestamped copies of the CSV files.
-const std::string backupFolder = "data/backups";
+const std::string backupFolder = "data/one_day_backup";
 
 // Suffix for the temporary file used during a safe save.
 // Example: "data/transactions.csv" is first written to "data/transactions.csv.tmp".
@@ -587,7 +587,7 @@ bool FileManager::weeklyBackupIfDue() {
     }
 
     // Back up if there has never been a backup, or the last one is a week old.
-    if (newest.empty() || DateUtils::daysBetween(newest, today) >= 7) {
+    if (newest.empty() || DateUtils::daysBetween(newest, today) >= 1) {
         return backupAllData();
     }
 
