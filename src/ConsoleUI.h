@@ -4,6 +4,7 @@
 #include "models.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // Everything that draws on the screen or reads the keyboard.
@@ -32,6 +33,12 @@ namespace ConsoleUI
     std::string readMonth(const std::string &prompt, const std::string &fallback, const std::string &hintText = "");
     bool confirm(const std::string &prompt, const std::string &hintText = "");
     std::string readPin(const std::string &prompt, const std::string &hintText = ""); // shows * instead of digits
+
+    // Shows a numbered list and lets the user pick one item by number.
+    // allowNew: a typed name (not a number) is returned as a new item.
+    // allowSkip: pressing Enter returns "" instead of asking again.
+    std::string pickFromList(const std::string &title, const std::vector<std::string> &items,
+                             const std::string &hintText, bool allowNew, bool allowSkip);
 
     // Tables and charts
     void showMenu();

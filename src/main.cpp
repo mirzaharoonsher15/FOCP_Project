@@ -5,6 +5,7 @@
 #include "models.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -46,6 +47,26 @@ namespace
         return h;
     }
 
+    // ---------------- Categories ----------------
+    std::string lower(std::string s)
+    {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+        return s;
+    }
+
+    bool sameText(const std::string &a, const std::string &b) { return lower(a) == lower(b); }
+
+    // Adds name to the list unless it is already there (upper/lower case is ignored).
+    // Returns the spelling that is stored in the list, so "food" becomes "Food".
+    std::string addUnique(std::vector<std::string> &list, const std::string &name)
+    {
+        for (const auto &item : list)
+            if (sameText(item, name))
+                return item;
+        list.push_back(name);
+        return name;
+    }
+
     // ---------------- Loading and saving ----------------
     void saveTxns()
     {
@@ -75,11 +96,14 @@ namespace
 
     void saveConfig()
     {
-        FileManager::saveCsv(CONFIG_FILE, {{"Key", "Value"},
-                                           {"currency", config.currencySymbol},
-                                           {"pinEnabled", config.pinEnabled ? "1" : "0"},
-                                           {"pinHash", std::to_string(config.pinHash)},
-                                           {"sort", std::to_string(static_cast<int>(config.defaultSort))}});
+        CsvData d{{"Key", "Value"},
+                  {"currency", config.currencySymbol},
+                  {"pinEnabled", config.pinEnabled ? "1" : "0"},
+                  {"pinHash", std::to_string(config.pinHash)},
+                  {"sort", std::to_string(static_cast<int>(config.defaultSort))}};
+        for (const auto &c : config.categories) // one row per category
+            d.push_back({"category", c});
+        FileManager::saveCsv(CONFIG_FILE, d);
     }
 
     // Reads a CSV file and passes each data row to "use". Bad rows are skipped,
@@ -115,6 +139,19 @@ namespace
 
     void loadAll()
     {
+        std::vector<std::string> savedCategories;
+        loadRows(CONFIG_FILE, 2, [&](const CsvRow &r) {
+            if (r[0] == "currency") config.currencySymbol = r[1];
+            else if (r[0] == "pinEnabled") config.pinEnabled = r[1] == "1";
+            else if (r[0] == "pinHash") config.pinHash = static_cast<uint32_t>(std::stoul(r[1]));
+            else if (r[0] == "sort")
+                config.defaultSort = static_cast<SortField>(std::max(0, std::min(5, std::stoi(r[1]))));
+            else if (r[0] == "category" && !r[1].empty())
+                addUnique(savedCategories, r[1]);
+        });
+        if (!savedCategories.empty())
+            config.categories = savedCategories; // otherwise the default list from models.h is used
+
         loadRows(TXN_FILE, 9, [](const CsvRow &r) {
             txns.push_back({r[0], r[1], r[2], stringToTxnType(r[3]), r[4], r[5], r[6], r[7], std::stod(r[8])});
         });
@@ -124,13 +161,18 @@ namespace
         loadRows(RULE_FILE, 7, [](const CsvRow &r) {
             rules.push_back({r[0], r[1], r[2], r[3], std::stod(r[4]), std::stoi(r[5]), r[6]});
         });
-        loadRows(CONFIG_FILE, 2, [](const CsvRow &r) {
-            if (r[0] == "currency") config.currencySymbol = r[1];
-            else if (r[0] == "pinEnabled") config.pinEnabled = r[1] == "1";
-            else if (r[0] == "pinHash") config.pinHash = static_cast<uint32_t>(std::stoul(r[1]));
-            else if (r[0] == "sort")
-                config.defaultSort = static_cast<SortField>(std::max(0, std::min(5, std::stoi(r[1]))));
-        });
+
+        // Old data may use categories that are not in the list yet: add them, and
+        // unify spelling so "food" and "Food" are counted as one category.
+        for (auto &t : txns)
+            if (!t.category.empty())
+                t.category = addUnique(config.categories, t.category);
+        for (auto &b : budgets)
+            if (!b.category.empty())
+                b.category = addUnique(config.categories, b.category);
+        for (auto &r : rules)
+            if (!r.category.empty())
+                r.category = addUnique(config.categories, r.category);
     }
 
     // ---------------- Transactions ----------------
@@ -152,6 +194,32 @@ namespace
             history.erase(history.begin());
     }
 
+    // Shows the category list. The user picks a number or types a new name;
+    // a new name is added to the list and saved straight away.
+    std::string chooseCategory(const std::string &title = "Category")
+    {
+        while (true)
+        {
+            std::string c = ui::pickFromList(title, config.categories,
+                                             "Groups your spending in charts and budgets, for example Food or Bills.",
+                                             true, false);
+            if (c.size() > 25)
+            {
+                ui::error("Category names can be at most 25 characters.");
+                continue;
+            }
+            c[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(c[0]))); // "food" -> "Food"
+            const std::size_t before = config.categories.size();
+            c = addUnique(config.categories, c);
+            if (config.categories.size() != before)
+            {
+                saveConfig();
+                ui::success("New category added to your list: " + c);
+            }
+            return c;
+        }
+    }
+
     std::string chooseMode()
     {
         const auto &m = config.paymentModes;
@@ -167,7 +235,7 @@ namespace
         t.type = ui::readInt("Type (1 = Expense, 2 = Income): ", 1, 2,
                              "Expense is money you spend. Income is money you receive, such as salary or pocket money.") == 2 ? TxnType::INCOME : TxnType::EXPENSE;
         t.amount = ui::readAmount("Amount: ", "Type only the number, without the currency name. Example: 1500 or 99.50");
-        t.category = ui::readRequired("Category: ", "Groups your spending in charts and budgets, for example Food, Transport or Bills.");
+        t.category = chooseCategory();
         t.paymentMode = chooseMode();
         t.date = ui::readDate("Date", t.date, "Type the date as YYYY-MM-DD, or press Enter to use the date in brackets.");
         t.description = ui::readLine("Description: ", "A short note to remember what this was. You may leave it empty.");
@@ -225,7 +293,7 @@ namespace
         std::cout << "Leave a field empty to ignore it.\n";
         ui::hint("Press Enter to skip any question. Every answer you give must match at the same time.");
         f.keyword = ui::readLine("Keyword: ", "A word to look for in the description, category or tags.");
-        f.category = ui::readLine("Category: ", "Show only this category, for example Food.");
+        f.category = ui::pickFromList("Category", config.categories, "Show only this category.", false, true);
         if (ui::confirm("Filter by date range?", "Choose y to show only transactions between two dates."))
         {
             f.startDate = ui::readDate("From", thisMonth() + "-01", "First day to include (YYYY-MM-DD).");
@@ -257,12 +325,12 @@ namespace
         ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth()), config.currencySymbol);
         if (!ui::confirm("Set or change a budget?", "A budget is the most you plan to spend on one category in a month."))
             return;
-        const std::string category = ui::readRequired("Category (same spelling as your expenses): ", "Use the same category name you type when adding expenses, so they are counted.");
+        const std::string category = chooseCategory("Budget category");
         const double limit = ui::readAmount("Monthly limit: ", "The most you want to spend on this category in one month.");
         const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100,
                                          "You get a warning when spending reaches this part of the limit. 80 is a good start.") / 100.0;
         auto it = std::find_if(budgets.begin(), budgets.end(),
-                               [&](const CategoryBudget &b) { return b.category == category; });
+                               [&](const CategoryBudget &b) { return sameText(b.category, category); });
         if (it == budgets.end())
             budgets.push_back({category, limit, alert});
         else
@@ -316,7 +384,7 @@ namespace
                     highest = std::max(highest, std::atoi(x.ruleId.c_str() + 1));
             r.ruleId = "R" + std::to_string(highest + 1);
             r.title = ui::readRequired("Title: ", "A name for the payment, for example Internet bill.");
-            r.category = ui::readRequired("Category: ", "The category this payment is counted under, for example Bills.");
+            r.category = chooseCategory();
             r.paymentMode = chooseMode();
             r.amount = ui::readAmount("Amount: ", "How much is paid each month. Type only the number.");
             r.billingDay = ui::readInt("Billing day (1-31): ", 1, 31,

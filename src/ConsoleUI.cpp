@@ -177,6 +177,45 @@ namespace ConsoleUI
         return s == "y" || s == "Y";
     }
 
+    std::string pickFromList(const std::string &title, const std::vector<std::string> &items,
+                             const std::string &hintText, bool allowNew, bool allowSkip)
+    {
+        std::cout << paint(title, Color::BOLD) << "\n";
+        for (std::size_t i = 0; i < items.size(); ++i)
+            std::cout << "  " << std::setw(2) << i + 1 << ". " << items[i] << "\n";
+
+        std::string h = hintText;
+        h += (h.empty() ? "" : " ");
+        h += allowNew ? "Type a number to choose, or type a new name to add it to the list."
+                      : "Type the number of your choice.";
+        if (allowSkip)
+            h += " Press Enter to skip.";
+
+        while (true)
+        {
+            const std::string s = readLine("> ", h);
+            h.clear();
+            const bool digitsOnly = !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+            if (s.empty())
+            {
+                if (allowSkip)
+                    return "";
+                error("Please choose an item.");
+            }
+            else if (digitsOnly)
+            {
+                const std::size_t n = s.size() > 9 ? 0 : std::stoul(s);
+                if (n >= 1 && n <= items.size())
+                    return items[n - 1];
+                error("Choose a number from 1 to " + std::to_string(items.size()) + ".");
+            }
+            else if (allowNew)
+                return s;
+            else
+                error("Choose one of the listed numbers.");
+        }
+    }
+
     std::string readPin(const std::string &prompt, const std::string &hintText)
     {
         if (!hintText.empty())
