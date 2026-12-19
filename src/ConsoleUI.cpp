@@ -63,6 +63,7 @@ namespace ConsoleUI
         else if (color == Color::GREEN) code = "32";
         else if (color == Color::YELLOW) code = "33";
         else if (color == Color::CYAN) code = "36";
+        else if (color == Color::GRAY) code = "90";
         return "\033[" + std::string(code) + "m" + text + "\033[0m";
     }
 
@@ -80,10 +81,13 @@ namespace ConsoleUI
     void error(const std::string &msg) { std::cout << paint("[Error] " + msg, Color::RED) << "\n"; }
     void success(const std::string &msg) { std::cout << paint("[OK] " + msg, Color::GREEN) << "\n"; }
     void warning(const std::string &msg) { std::cout << paint("[!] " + msg, Color::YELLOW) << "\n"; }
+    void hint(const std::string &msg) { std::cout << paint("  Tip: " + msg, Color::GRAY) << "\n"; }
     void pause() { readLine("\nPress Enter to continue..."); }
 
-    std::string readLine(const std::string &prompt)
+    std::string readLine(const std::string &prompt, const std::string &hintText)
     {
+        if (!hintText.empty())
+            hint(hintText); // explanation first, then the question
         std::cout << prompt << std::flush;
         std::string line;
         if (!std::getline(std::cin, line))
@@ -94,22 +98,26 @@ namespace ConsoleUI
         return line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
     }
 
-    std::string readRequired(const std::string &prompt)
+    std::string readRequired(const std::string &prompt, const std::string &hintText)
     {
+        std::string h = hintText; // shown once, not again after a wrong answer
         while (true)
         {
-            std::string s = readLine(prompt);
+            std::string s = readLine(prompt, h);
+            h.clear();
             if (!s.empty())
                 return s;
             error("This field cannot be empty.");
         }
     }
 
-    int readInt(const std::string &prompt, int min, int max)
+    int readInt(const std::string &prompt, int min, int max, const std::string &hintText)
     {
+        std::string h = hintText;
         while (true)
         {
-            std::istringstream in(readLine(prompt));
+            std::istringstream in(readLine(prompt, h));
+            h.clear();
             int value;
             char extra;
             if (in >> value && !(in >> extra) && value >= min && value <= max)
@@ -118,11 +126,13 @@ namespace ConsoleUI
         }
     }
 
-    double readAmount(const std::string &prompt)
+    double readAmount(const std::string &prompt, const std::string &hintText)
     {
+        std::string h = hintText;
         while (true)
         {
-            std::istringstream in(readLine(prompt));
+            std::istringstream in(readLine(prompt, h));
+            h.clear();
             double value;
             char extra;
             if (in >> value && !(in >> extra) && std::isfinite(value) && value >= 0.01 && value <= 1e12)
@@ -131,11 +141,13 @@ namespace ConsoleUI
         }
     }
 
-    std::string readDate(const std::string &prompt, const std::string &fallback)
+    std::string readDate(const std::string &prompt, const std::string &fallback, const std::string &hintText)
     {
+        std::string h = hintText;
         while (true)
         {
-            std::string s = readLine(prompt + " [" + fallback + "]: ");
+            std::string s = readLine(prompt + " [" + fallback + "]: ", h);
+            h.clear();
             if (s.empty())
                 return fallback;
             if (DateUtils::isValidDate(s))
@@ -144,11 +156,13 @@ namespace ConsoleUI
         }
     }
 
-    std::string readMonth(const std::string &prompt, const std::string &fallback)
+    std::string readMonth(const std::string &prompt, const std::string &fallback, const std::string &hintText)
     {
+        std::string h = hintText;
         while (true)
         {
-            std::string s = readLine(prompt + " [" + fallback + "]: ");
+            std::string s = readLine(prompt + " [" + fallback + "]: ", h);
+            h.clear();
             if (s.empty())
                 return fallback;
             if (DateUtils::isValidDate(s + "-01"))
@@ -157,14 +171,16 @@ namespace ConsoleUI
         }
     }
 
-    bool confirm(const std::string &prompt)
+    bool confirm(const std::string &prompt, const std::string &hintText)
     {
-        std::string s = readLine(prompt + " (y/N): ");
+        std::string s = readLine(prompt + " (y/N): ", hintText);
         return s == "y" || s == "Y";
     }
 
-    std::string readPin(const std::string &prompt)
+    std::string readPin(const std::string &prompt, const std::string &hintText)
     {
+        if (!hintText.empty())
+            hint(hintText);
 #ifdef _WIN32
         if (!_isatty(_fileno(stdin)))
             return readLine(prompt);

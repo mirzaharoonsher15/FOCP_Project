@@ -155,6 +155,7 @@ namespace
     std::string chooseMode()
     {
         const auto &m = config.paymentModes;
+        ui::hint("The wallet or account the money moves through. Type the number of your choice.");
         for (std::size_t i = 0; i < m.size(); ++i)
             std::cout << "  " << i + 1 << ". " << m[i] << "\n";
         return m[ui::readInt("Payment mode: ", 1, static_cast<int>(m.size())) - 1];
@@ -163,13 +164,14 @@ namespace
     // Asks for every field; used by both add and edit.
     void fillTransaction(Transaction &t)
     {
-        t.type = ui::readInt("Type (1 = Expense, 2 = Income): ", 1, 2) == 2 ? TxnType::INCOME : TxnType::EXPENSE;
-        t.amount = ui::readAmount("Amount: ");
-        t.category = ui::readRequired("Category: ");
+        t.type = ui::readInt("Type (1 = Expense, 2 = Income): ", 1, 2,
+                             "Expense is money you spend. Income is money you receive, such as salary or pocket money.") == 2 ? TxnType::INCOME : TxnType::EXPENSE;
+        t.amount = ui::readAmount("Amount: ", "Type only the number, without the currency name. Example: 1500 or 99.50");
+        t.category = ui::readRequired("Category: ", "Groups your spending in charts and budgets, for example Food, Transport or Bills.");
         t.paymentMode = chooseMode();
-        t.date = ui::readDate("Date", t.date);
-        t.description = ui::readLine("Description: ");
-        t.tags = ui::readLine("Tags (optional): ");
+        t.date = ui::readDate("Date", t.date, "Type the date as YYYY-MM-DD, or press Enter to use the date in brackets.");
+        t.description = ui::readLine("Description: ", "A short note to remember what this was. You may leave it empty.");
+        t.tags = ui::readLine("Tags (optional): ", "Words to find this transaction later, for example: urgent, family. You may leave it empty.");
     }
 
     void addTransaction()
@@ -189,7 +191,7 @@ namespace
     void editOrDelete(bool deleting)
     {
         ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
-        const std::string id = ui::readLine("Transaction ID (Enter to cancel): ");
+        const std::string id = ui::readLine("Transaction ID (Enter to cancel): ", "Copy the ID from the first column of the table, for example T0003.");
         if (id.empty())
             return;
         auto it = std::find_if(txns.begin(), txns.end(), [&](const Transaction &t) { return t.txnId == id; });
@@ -200,7 +202,7 @@ namespace
         }
         if (deleting)
         {
-            if (!ui::confirm("Delete " + id + "?"))
+            if (!ui::confirm("Delete " + id + "?", "This removes the transaction. You can bring it back with Undo in the menu."))
                 return;
             remember("delete");
             txns.erase(it);
@@ -221,12 +223,13 @@ namespace
         ui::header("Search / filter");
         FilterCriteria f;
         std::cout << "Leave a field empty to ignore it.\n";
-        f.keyword = ui::readLine("Keyword: ");
-        f.category = ui::readLine("Category: ");
-        if (ui::confirm("Filter by date range?"))
+        ui::hint("Press Enter to skip any question. Every answer you give must match at the same time.");
+        f.keyword = ui::readLine("Keyword: ", "A word to look for in the description, category or tags.");
+        f.category = ui::readLine("Category: ", "Show only this category, for example Food.");
+        if (ui::confirm("Filter by date range?", "Choose y to show only transactions between two dates."))
         {
-            f.startDate = ui::readDate("From", thisMonth() + "-01");
-            f.endDate = ui::readDate("To", today());
+            f.startDate = ui::readDate("From", thisMonth() + "-01", "First day to include (YYYY-MM-DD).");
+            f.endDate = ui::readDate("To", today(), "Last day to include (YYYY-MM-DD). This day is included.");
         }
         ui::showTransactions(Analytics::filterTransactions(txns, f), config.currencySymbol);
     }
@@ -252,11 +255,12 @@ namespace
     {
         ui::header("Budgets");
         ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth()), config.currencySymbol);
-        if (!ui::confirm("Set or change a budget?"))
+        if (!ui::confirm("Set or change a budget?", "A budget is the most you plan to spend on one category in a month."))
             return;
-        const std::string category = ui::readRequired("Category (same spelling as your expenses): ");
-        const double limit = ui::readAmount("Monthly limit: ");
-        const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100) / 100.0;
+        const std::string category = ui::readRequired("Category (same spelling as your expenses): ", "Use the same category name you type when adding expenses, so they are counted.");
+        const double limit = ui::readAmount("Monthly limit: ", "The most you want to spend on this category in one month.");
+        const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100,
+                                         "You get a warning when spending reaches this part of the limit. 80 is a good start.") / 100.0;
         auto it = std::find_if(budgets.begin(), budgets.end(),
                                [&](const CategoryBudget &b) { return b.category == category; });
         if (it == budgets.end())
@@ -301,7 +305,8 @@ namespace
         for (std::size_t i = 0; i < rules.size(); ++i)
             std::cout << i + 1 << ". " << rules[i].title << "  " << ui::money(rules[i].amount, config.currencySymbol)
                       << "  on day " << rules[i].billingDay << "\n";
-        const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2);
+        const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2,
+                                         "A recurring payment is added automatically once a month, for example rent or internet.");
         if (choice == 1)
         {
             RecurringRule r;
@@ -310,18 +315,20 @@ namespace
                 if (x.ruleId.size() > 1)
                     highest = std::max(highest, std::atoi(x.ruleId.c_str() + 1));
             r.ruleId = "R" + std::to_string(highest + 1);
-            r.title = ui::readRequired("Title: ");
-            r.category = ui::readRequired("Category: ");
+            r.title = ui::readRequired("Title: ", "A name for the payment, for example Internet bill.");
+            r.category = ui::readRequired("Category: ", "The category this payment is counted under, for example Bills.");
             r.paymentMode = chooseMode();
-            r.amount = ui::readAmount("Amount: ");
-            r.billingDay = ui::readInt("Billing day (1-31): ", 1, 31);
+            r.amount = ui::readAmount("Amount: ", "How much is paid each month. Type only the number.");
+            r.billingDay = ui::readInt("Billing day (1-31): ", 1, 31,
+                                       "The day of the month it is paid. In short months the last day of the month is used.");
             rules.push_back(r);
             saveRules();
             processRecurring();
         }
         else if (choice == 2 && !rules.empty())
         {
-            const int n = ui::readInt("Number to remove: ", 1, static_cast<int>(rules.size()));
+            const int n = ui::readInt("Number to remove: ", 1, static_cast<int>(rules.size()),
+                                         "Type the number shown at the start of the line.");
             rules.erase(rules.begin() + (n - 1));
             saveRules();
         }
@@ -331,12 +338,12 @@ namespace
     {
         ui::header("Settings");
         std::cout << "1. Set PIN\n2. Disable PIN\n3. Currency\n4. Default sort\n5. Back up transactions now\n0. Back\n";
-        const int choice = ui::readInt("Choice: ", 0, 5);
+        const int choice = ui::readInt("Choice: ", 0, 5, "Type the number of the setting you want to change.");
         if (choice == 1)
         {
-            const std::string pin = ui::readPin("New PIN (4-8 digits): ");
+            const std::string pin = ui::readPin("New PIN (4-8 digits): ", "Digits only. You will need this PIN every time the program starts.");
             if (pin.size() < 4 || pin.size() > 8 || pin.find_first_not_of("0123456789") != std::string::npos ||
-                pin != ui::readPin("Repeat PIN: "))
+                pin != ui::readPin("Repeat PIN: ", "Type the same PIN again to make sure it is correct."))
             {
                 ui::error("PIN must be 4-8 digits and both entries must match.");
                 return;
@@ -347,11 +354,11 @@ namespace
         else if (choice == 2)
             config.pinEnabled = false;
         else if (choice == 3)
-            config.currencySymbol = ui::readRequired("Currency symbol: ");
+            config.currencySymbol = ui::readRequired("Currency symbol: ", "Shown before every amount, for example PKR or Rs.");
         else if (choice == 4)
         {
             std::cout << "1. Newest  2. Oldest  3. Highest amount  4. Lowest amount  5. Category  6. Payment mode\n";
-            config.defaultSort = static_cast<SortField>(ui::readInt("Sort: ", 1, 6) - 1);
+            config.defaultSort = static_cast<SortField>(ui::readInt("Sort: ", 1, 6, "Decides the order of transaction lists. Type the number of your choice.") - 1);
         }
         else if (choice == 5)
         {
@@ -371,7 +378,7 @@ namespace
             return true;
         for (int left = 3; left > 0; --left)
         {
-            if (hashPin(ui::readPin("Enter PIN: ")) == config.pinHash)
+            if (hashPin(ui::readPin("Enter PIN: ", "Type your PIN. The digits appear as stars.")) == config.pinHash)
                 return true;
             ui::error("Wrong PIN. Attempts left: " + std::to_string(left - 1));
         }
@@ -436,7 +443,7 @@ int main(int argc, char *argv[])
     while (true)
     {
         ui::showMenu();
-        const int choice = ui::readInt("Choice: ", 0, 12);
+        const int choice = ui::readInt("Choice: ", 0, 12, "Type the number of what you want to do. 0 closes the program.");
         switch (choice)
         {
         case 0: return 0;
@@ -458,7 +465,7 @@ int main(int argc, char *argv[])
                 saveTxns();
             }
             break;
-        case 7: report(ui::readMonth("Month", thisMonth())); break;
+        case 7: report(ui::readMonth("Month", thisMonth(), "Which month to show, as YYYY-MM. Press Enter for the current month.")); break;
         case 8: budgetMenu(); break;
         case 9: recurringMenu(); break;
         case 10:

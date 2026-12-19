@@ -9,7 +9,7 @@
 // Everything that draws on the screen or reads the keyboard.
 namespace ConsoleUI
 {
-    enum class Color { RED, GREEN, YELLOW, CYAN, BOLD };
+    enum class Color { RED, GREEN, YELLOW, CYAN, GRAY, BOLD };
 
     void init(bool useColor); // enables ANSI colors on Windows
     std::string paint(const std::string &text, Color color);
@@ -19,17 +19,19 @@ namespace ConsoleUI
     void error(const std::string &msg);
     void success(const std::string &msg);
     void warning(const std::string &msg);
+    void hint(const std::string &msg); // grey explanation line, shown above a question
     void pause();
 
-    // Input (each one repeats until the value is valid)
-    std::string readLine(const std::string &prompt);
-    std::string readRequired(const std::string &prompt);
-    int readInt(const std::string &prompt, int min, int max);
-    double readAmount(const std::string &prompt);
-    std::string readDate(const std::string &prompt, const std::string &fallback);
-    std::string readMonth(const std::string &prompt, const std::string &fallback);
-    bool confirm(const std::string &prompt);
-    std::string readPin(const std::string &prompt); // shows * instead of digits
+    // Input (each one repeats until the value is valid).
+    // hintText is an optional explanation printed once above the question.
+    std::string readLine(const std::string &prompt, const std::string &hintText = "");
+    std::string readRequired(const std::string &prompt, const std::string &hintText = "");
+    int readInt(const std::string &prompt, int min, int max, const std::string &hintText = "");
+    double readAmount(const std::string &prompt, const std::string &hintText = "");
+    std::string readDate(const std::string &prompt, const std::string &fallback, const std::string &hintText = "");
+    std::string readMonth(const std::string &prompt, const std::string &fallback, const std::string &hintText = "");
+    bool confirm(const std::string &prompt, const std::string &hintText = "");
+    std::string readPin(const std::string &prompt, const std::string &hintText = ""); // shows * instead of digits
 
     // Tables and charts
     void showMenu();
