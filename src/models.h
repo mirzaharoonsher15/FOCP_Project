@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
-#include <cstdint>
+
+// Shared data structures. Analytics, FileManager and DateUtils only need the
+// parts that existed before; everything marked NEW is used by main/ConsoleUI.
 
 enum class TxnType {
     EXPENSE,
@@ -24,6 +27,15 @@ enum class BudgetStatus {
     EXCEEDED
 };
 
+// NEW: direction of a savings-wallet transfer.
+enum class SavingsDir {
+    DEPOSIT,  // payment mode -> savings wallet
+    WITHDRAW  // savings wallet -> payment mode
+};
+
+// NEW: name of the separate savings wallet (cannot be used as a payment mode).
+inline const std::string SAVINGS_WALLET = "Savings";
+
 struct Transaction {
     std::string txnId;
     std::string date;
@@ -34,6 +46,18 @@ struct Transaction {
     std::string tags;
     std::string description;
     double amount = 0.0;
+};
+
+// NEW: a transfer between a payment mode and the savings wallet.
+// It is stored separately, so it never counts as income or spending.
+struct SavingsEntry {
+    std::string id;
+    std::string date;
+    std::string time;
+    SavingsDir direction = SavingsDir::DEPOSIT;
+    std::string paymentMode;
+    double amount = 0.0;
+    std::string note;
 };
 
 struct CategoryBudget {
@@ -58,18 +82,26 @@ struct AppConfig {
     uint32_t pinHash = 0;
     SortField defaultSort = SortField::DATE_DESC;
     int backupRetentionLimit = 10;
+
+    // More payment options (users can add their own in Settings).
     std::vector<std::string> paymentModes = {
-        "Cash",
-        "Bank/Raast",
-        "Debit Card",
-        "JazzCash",
-        "EasyPaisa"
-    };
+        "Cash", "Bank/Raast", "Debit Card", "JazzCash", "EasyPaisa",
+        "Credit Card", "NayaPay", "SadaPay", "Online Banking", "Cheque"};
+
+    // NEW: categories grow automatically when the user types a new one.
+    std::vector<std::string> categories = {
+        "Food", "Transport", "Bills", "Rent", "Shopping", "Health", "Education",
+        "Entertainment", "Groceries", "Salary", "Pocket Money", "Gift", "Other"};
+
+    // NEW: saved keyword/tag list.
+    std::vector<std::string> keywords = {
+        "essential", "monthly", "family", "work", "shopping", "urgent", "gift"};
 };
 
 struct LedgerSnapshot {
     std::vector<Transaction> transactions;
     std::string actionDescription;
+    std::vector<SavingsEntry> savings; // NEW: undo also restores savings transfers
 };
 
 struct FilterCriteria {
@@ -123,4 +155,12 @@ inline TxnType stringToTxnType(const std::string& str) {
         return TxnType::INCOME;
     }
     return TxnType::EXPENSE;
+}
+
+inline std::string savingsDirToString(SavingsDir d) {
+    return (d == SavingsDir::WITHDRAW) ? "WITHDRAW" : "DEPOSIT";
+}
+
+inline SavingsDir stringToSavingsDir(const std::string& s) {
+    return (s == "WITHDRAW") ? SavingsDir::WITHDRAW : SavingsDir::DEPOSIT;
 }
