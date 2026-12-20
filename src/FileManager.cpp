@@ -16,14 +16,11 @@
 
 #include "FileManager.h"
 #include "DateUtils.h"  // getCurrentDate() and getCurrentTime() make the backup timestamps
-#include "Analytics.h"  // monthly, category, payment-mode and daily summaries for the chart export
 
 #include <cstddef>      // std::size_t
 #include <filesystem>   // std::filesystem: create folders, check files, copy and rename
 #include <fstream>      // std::ifstream (read) and std::ofstream (write)
-#include <iomanip>      // std::setprecision and std::fixed for money and percentages
 #include <iostream>     // std::cout (error messages)
-#include <sstream>      // std::ostringstream for formatting numbers
 #include <string>
 #include <system_error> // std::error_code: lets filesystem functions report errors without exceptions
 #include <vector>
@@ -596,127 +593,3 @@ bool FileManager::weeklyBackupIfDue() {
 
     return true;  // The last backup is recent enough, so nothing to do
 }
-// =============================================================================
-// Chart export (for Excel charts)
-// -----------------------------------------------------------------------------
-// WHAT IT DOES:
-//   Writes four CSV files into a folder so Excel can draw charts directly:
-//     chart_monthly_trend.csv     income, expense, net and running net per month
-//     chart_category_expense.csv  expense total and percentage per category
-//     chart_payment_modes.csv     expense total and percentage per payment mode
-//     chart_daily_<YYYY-MM>.csv   income, expense, net and running expense per day
-//
-// HOW IT WORKS:
-//   The numbers come from the Analytics functions, so the charts always match
-//   the Summary screen. Money is written with two decimals and percentages with
-//   one decimal, so Excel reads every cell as a number. Each file has a header
-//   row, and the UTF-8 byte-order mark makes Excel show non-English text correctly.
-//   Writing is done straight to the file (not through saveCsv), so the export
-//   never touches the live transactions.csv.
-// =============================================================================
-namespace {
-
-// Two decimals for money, for example 1250.50.
-std::string formatMoney(double value) {
-    std::ostringstream os;
-    os << std::fixed << std::setprecision(2) << value;
-    return os.str();
-}
-
-// One decimal for percentages, for example 37.5.
-std::string formatPercent(double value) {
-    std::ostringstream os;
-    os << std::fixed << std::setprecision(1) << value;
-    return os.str();
-}
-
-// Writes one chart file: BOM first, then one CSV line per row.
-bool writeChartFile(const std::string& path, const FileManager::CsvData& rows) {
-    std::ofstream out(path, std::ios::trunc | std::ios::binary);
-    if (!out.is_open()) {
-        std::cout << "[File error] " << "Could not create the chart file '" + path + "'. "
-                  << "It may be open in Excel. Close it and try again." << "\n";
-        return false;
-    }
-
-    out << utf8Bom;
-    for (const FileManager::CsvRow& row : rows) {
-        out << FileManager::makeCsvLine(row) << '\n';
-    }
-
-    out.close();  // close() reports write errors that the destructor would hide
-    if (out.fail()) {
-        std::cout << "[File error] " << "Could not finish writing '" + path + "'. The disk may be full." << "\n";
-        return false;
-    }
-    return true;
-}
-
-}  // namespace
-
-namespace FileManager {
-
-bool exportChartData(const std::vector<Transaction>& txns,
-                     const std::string& folder,
-                     const std::string& yearMonth) {
-    std::error_code ec;
-    fs::create_directories(folder, ec);
-    if (ec) {
-        std::cout << "[File error] " << "Could not create the chart folder '" + folder + "'." << "\n"
-                  << "  Reason: " << ec.message() << "\n";
-        return false;
-    }
-
-    // 1. Monthly trend: line or column chart.
-    CsvData monthly = {{"Month", "Income", "Expense", "Net", "Cumulative Net"}};
-    double cumulativeNet = 0.0;
-    for (const Analytics::PeriodSummary& p : Analytics::computeMonthlyTrend(txns)) {
-        cumulativeNet += p.netBalance;
-        monthly.push_back({p.period,
-                           formatMoney(p.totalIncome),
-                           formatMoney(p.totalExpense),
-                           formatMoney(p.netBalance),
-                           formatMoney(cumulativeNet)});
-    }
-
-    // 2. Expense by category: pie or bar chart.
-    CsvData categories = {{"Category", "Amount", "Percentage", "Transactions"}};
-    for (const Analytics::CategoryBreakdown& c :
-         Analytics::computeCategoryBreakdown(txns, TxnType::EXPENSE)) {
-        categories.push_back({c.category,
-                              formatMoney(c.totalAmount),
-                              formatPercent(c.percentage),
-                              std::to_string(c.transactionCount)});
-    }
-
-    // 3. Expense by payment mode: pie or bar chart.
-    CsvData modes = {{"Payment mode", "Amount", "Percentage", "Transactions"}};
-    for (const Analytics::PaymentModeBreakdown& m :
-         Analytics::computePaymentModeBreakdown(txns, TxnType::EXPENSE)) {
-        modes.push_back({m.paymentMode,
-                         formatMoney(m.totalAmount),
-                         formatPercent(m.percentage),
-                         std::to_string(m.transactionCount)});
-    }
-
-    // 4. Daily detail for one month: line chart to spot spending spikes.
-    CsvData daily = {{"Day", "Income", "Expense", "Net", "Cumulative Expense"}};
-    double cumulativeExpense = 0.0;
-    for (const Analytics::PeriodSummary& d : Analytics::computeDailyTrend(txns, yearMonth)) {
-        cumulativeExpense += d.totalExpense;
-        daily.push_back({d.period,
-                         formatMoney(d.totalIncome),
-                         formatMoney(d.totalExpense),
-                         formatMoney(d.netBalance),
-                         formatMoney(cumulativeExpense)});
-    }
-
-    // Write all four files. Keep going after a failure so the user gets every file that can be written.
-    bool ok = writeChartFile(folder + "/chart_monthly_trend.csv", monthly);
-    ok = writeChartFile(folder + "/chart_category_expense.csv", categories) && ok;
-    ok = writeChartFile(folder + "/chart_payment_modes.csv", modes) && ok;
-    ok = writeChartFile(folder + "/chart_daily_" + yearMonth + ".csv", daily) && ok;
-    return ok;
-}
-
-}  // namespace FileManager
