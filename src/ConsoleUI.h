@@ -3,6 +3,7 @@
 #include "Analytics.h"
 #include "models.h"
 
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,6 +33,10 @@ namespace ConsoleUI
     double readAmount(const std::string &prompt, const std::string &hintText = "");
     std::string readDate(const std::string &prompt, const std::string &fallback, const std::string &hintText = "");
     std::string readMonth(const std::string &prompt, const std::string &fallback, const std::string &hintText = "");
+    // Optional date: Enter returns "".
+    std::string readOptionalDate(const std::string &prompt, const std::string &hintText = "");
+    // Amount that may not be above maxValue. Typing "all" returns maxValue.
+    double readAmountMax(const std::string &prompt, double maxValue, const std::string &hintText = "");
     bool confirm(const std::string &prompt, const std::string &hintText = "");
     std::string readPin(const std::string &prompt, const std::string &hintText = ""); // shows * instead of digits
 
@@ -64,9 +69,13 @@ namespace ConsoleUI
     void showBudgets(const std::vector<BudgetDiagnostics> &list, const std::string &currency);
     void showMoM(const std::string &label, const MoMComparison &m, const std::string &currency);
     void showOutliers(const std::vector<OutlierFlag> &list, const std::string &currency);
+    // debtNet: money moved by debts per payment mode (shown in the "Debts" column).
     void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
-                      const std::string &currency);
+                      const std::string &currency, const std::map<std::string, double> &debtNet = {});
+    void showDebts(const std::vector<DebtRecord> &debts, const std::vector<DebtPayment> &payments,
+                   const std::string &currency, const std::string &today);
+    void showDebtPayments(const DebtRecord &debt, const std::vector<DebtPayment> &payments,
+                          const std::string &currency);
     void showSavingsSummary(const Analytics::SavingsStats &s, const std::string &currency);
     void showSavingsHistory(const std::vector<SavingsEntry> &list, const std::string &currency);
-    
 }

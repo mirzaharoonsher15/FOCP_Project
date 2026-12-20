@@ -10,6 +10,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -21,12 +22,16 @@ namespace
 {
     const std::string TXN_FILE = "data/transactions.csv";
     const std::string SAVINGS_FILE = "data/savings.csv";
+    const std::string DEBT_FILE = "data/debts.csv";
+    const std::string DEBT_PAY_FILE = "data/debt_payments.csv";
     const std::string BUDGET_FILE = "data/budgets.csv";
     const std::string RULE_FILE = "data/recurring.csv";
     const std::string CONFIG_FILE = "data/config.csv";
 
     std::vector<Transaction> txns;
     std::vector<SavingsEntry> savings; // transfers to/from the separate savings wallet
+    std::vector<DebtRecord> debts;     // money lent to / borrowed from other people
+    std::vector<DebtPayment> debtPayments;
     std::vector<CategoryBudget> budgets;
     std::vector<RecurringRule> rules;
     std::vector<LedgerSnapshot> history; // for undo
@@ -79,17 +84,55 @@ namespace
 
     // Last safety net, used after Analytics' own checks. It refuses any change that pushes a wallet
     // below zero. A wallet that is already negative (old data) may stay as it is, but not get worse.
-    std::string walletProblem(const std::vector<Transaction> &newTxns, const std::vector<SavingsEntry> &newSavings)
+    // Debts that are linked to a wallet move money in or out of it:
+    //   lent money  = money out, repayment received = money in
+    //   borrowed    = money in,  repayment paid     = money out
+    // They are turned into hidden "movements" that only the balance checks see. Reports, budgets
+    // and charts keep using the real transactions, so a loan is never counted as spending.
+    std::vector<Transaction> debtMovements(const std::vector<DebtRecord> &d, const std::vector<DebtPayment> &p)
     {
+        std::vector<Transaction> moves;
+        for (const auto &x : d)
+            if (!x.paymentMode.empty())
+                moves.push_back({"M-" + x.id, x.date, "", x.direction == DebtDirection::LENT ? TxnType::EXPENSE : TxnType::INCOME,
+                                 "Debt", x.paymentMode, "", x.person, x.amount});
+        for (const auto &x : p)
+        {
+            if (x.paymentMode.empty())
+                continue;
+            const auto it = std::find_if(d.begin(), d.end(), [&](const DebtRecord &r) { return r.id == x.debtId; });
+            if (it == d.end())
+                continue;
+            moves.push_back({"M-" + x.id, x.date, "", it->direction == DebtDirection::LENT ? TxnType::INCOME : TxnType::EXPENSE,
+                             "Debt", x.paymentMode, "", it->person, x.amount});
+        }
+        return moves;
+    }
+
+    // Real transactions plus debt movements: use this wherever a balance is checked.
+    std::vector<Transaction> withDebts(const std::vector<Transaction> &real, const std::vector<DebtRecord> &d,
+                                       const std::vector<DebtPayment> &p)
+    {
+        std::vector<Transaction> all = real;
+        const auto moves = debtMovements(d, p);
+        all.insert(all.end(), moves.begin(), moves.end());
+        return all;
+    }
+
+    std::vector<Transaction> withDebts(const std::vector<Transaction> &real) { return withDebts(real, debts, debtPayments); }
+
+    // Last safety net, used after Analytics' own checks. It refuses any change that pushes a wallet
+    // below zero. A wallet that is already negative (old data) may stay as it is, but not get worse.
+    std::string walletProblem(const std::vector<Transaction> &newTxns, const std::vector<SavingsEntry> &newSavings,
+                              const std::vector<DebtRecord> &newDebts, const std::vector<DebtPayment> &newPays)
+    {
+        const auto beforeLedger = withDebts(txns);
+        const auto afterLedger = withDebts(newTxns, newDebts, newPays);
         auto worse = [](double now, double before) { return now < -0.005 && now < before - 0.005; };
-        if (worse(Analytics::computeAvailableBalance(newTxns, newSavings), Analytics::computeAvailableBalance(txns, savings)))
-            return "The total balance would go below zero.";
-        if (worse(Analytics::computeSavingsBalance(newSavings), Analytics::computeSavingsBalance(savings)))
-            return "The savings wallet would go below zero.";
         if (CHECK_EACH_MODE)
         {
-            const auto before = Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes);
-            for (const auto &a : Analytics::computeAllPaymentModeBalances(newTxns, newSavings, config.paymentModes))
+            const auto before = Analytics::computeAllPaymentModeBalances(beforeLedger, savings, config.paymentModes);
+            for (const auto &a : Analytics::computeAllPaymentModeBalances(afterLedger, newSavings, config.paymentModes))
             {
                 double old = 0;
                 for (const auto &b : before)
@@ -99,7 +142,32 @@ namespace
                     return "Not enough balance in " + a.paymentMode + " (it would become " + fmt(a.balance) + ").";
             }
         }
+        if (worse(Analytics::computeSavingsBalance(newSavings), Analytics::computeSavingsBalance(savings)))
+            return "The savings wallet would go below zero.";
+        if (worse(Analytics::computeAvailableBalance(afterLedger, newSavings), Analytics::computeAvailableBalance(beforeLedger, savings)))
+            return "The total balance would go below zero.";
         return "";
+    }
+
+    std::string walletProblem(const std::vector<Transaction> &newTxns, const std::vector<SavingsEntry> &newSavings)
+    {
+        return walletProblem(newTxns, newSavings, debts, debtPayments);
+    }
+
+    // Balance table: real income/expenses, plus a "Debts" column for money moved by debts.
+    void printBalances()
+    {
+        auto modes = Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes);
+        std::map<std::string, double> net;
+        for (const auto &m : debtMovements(debts, debtPayments))
+            net[m.paymentMode] += (m.type == TxnType::INCOME) ? m.amount : -m.amount;
+        for (auto &m : modes)
+        {
+            const auto it = net.find(m.paymentMode);
+            if (it != net.end())
+                m.balance += it->second;
+        }
+        ui::showBalances(modes, Analytics::computeSavingsBalance(savings), config.currencySymbol, net);
     }
 
     // ---------------- Loading and saving ----------------
@@ -143,6 +211,21 @@ namespace
         for (const auto &p : config.paymentModes)
             d.push_back({"mode", p});
         FileManager::saveCsv(CONFIG_FILE, d);
+    }
+
+    void saveDebts()
+    {
+        CsvData d{{"ID", "Person", "Direction", "Amount", "PaymentMode", "Date", "DueDate", "Note"}};
+        for (const auto &x : debts)
+            d.push_back({x.id, x.person, debtDirectionToString(x.direction), num(x.amount), x.paymentMode, x.date, x.dueDate, x.note});
+        if (!FileManager::saveCsv(DEBT_FILE, d))
+            ui::error("Could not save " + DEBT_FILE + ".");
+
+        CsvData p{{"ID", "DebtID", "Date", "Amount", "PaymentMode", "Note"}};
+        for (const auto &x : debtPayments)
+            p.push_back({x.id, x.debtId, x.date, num(x.amount), x.paymentMode, x.note});
+        if (!FileManager::saveCsv(DEBT_PAY_FILE, p))
+            ui::error("Could not save " + DEBT_PAY_FILE + ".");
     }
 
     void saveSavings()
@@ -208,6 +291,12 @@ namespace
         loadRows(SAVINGS_FILE, 7, [](const CsvRow &r) {
             savings.push_back({r[0], r[1], r[2], stringToSavingsDir(r[3]), r[4], std::stod(r[5]), r[6]});
         });
+        loadRows(DEBT_FILE, 8, [](const CsvRow &r) {
+            debts.push_back({r[0], r[1], stringToDebtDirection(r[2]), std::stod(r[3]), r[4], r[5], r[6], r[7]});
+        });
+        loadRows(DEBT_PAY_FILE, 6, [](const CsvRow &r) {
+            debtPayments.push_back({r[0], r[1], r[2], std::stod(r[3]), r[4], r[5]});
+        });
         loadRows(BUDGET_FILE, 3, [](const CsvRow &r) {
             budgets.push_back({r[0], std::stod(r[1]), std::stod(r[2])});
         });
@@ -224,6 +313,10 @@ namespace
         }
         for (auto &s : savings)
             if (!s.paymentMode.empty()) s.paymentMode = addUnique(config.paymentModes, s.paymentMode);
+        for (auto &d : debts)
+            if (!d.paymentMode.empty()) d.paymentMode = addUnique(config.paymentModes, d.paymentMode);
+        for (auto &p : debtPayments)
+            if (!p.paymentMode.empty()) p.paymentMode = addUnique(config.paymentModes, p.paymentMode);
         for (auto &b : budgets)
             if (!b.category.empty()) b.category = addUnique(config.categories, b.category);
         for (auto &r : rules)
@@ -258,7 +351,7 @@ namespace
 
     void remember(const std::string &action)
     {
-        history.push_back({txns, action, savings});
+        history.push_back({txns, action, savings, debts, debtPayments});
         if (history.size() > 20)
             history.erase(history.begin());
     }
@@ -366,7 +459,7 @@ namespace
         fillTransaction(t);
         t.txnId = nextTxnId();
 
-        const auto check = Analytics::validateTransactionBalance(txns, t, savings, "", CHECK_EACH_MODE);
+        const auto check = Analytics::validateTransactionBalance(withDebts(txns), t, savings, "", CHECK_EACH_MODE);
         std::string problem = check.allowed ? "" : check.errorMessage;
         if (problem.empty())
         {
@@ -410,7 +503,7 @@ namespace
         Transaction changed = *it;
         fillTransaction(changed);
 
-        const auto check = Analytics::validateTransactionBalance(txns, changed, savings, id, CHECK_EACH_MODE);
+        const auto check = Analytics::validateTransactionBalance(withDebts(txns), changed, savings, id, CHECK_EACH_MODE);
         std::string problem = check.allowed ? "" : check.errorMessage;
         if (problem.empty())
         {
@@ -498,7 +591,7 @@ namespace
         std::string problem;
         for (const auto &d : doomed)
         {
-            const auto check = Analytics::validateTransactionDeletion(work, d.txnId, savings, CHECK_EACH_MODE);
+            const auto check = Analytics::validateTransactionDeletion(withDebts(work), d.txnId, savings, CHECK_EACH_MODE);
             if (!check.allowed)
             {
                 problem = check.errorMessage;
@@ -535,6 +628,10 @@ namespace
             ui::warning("Cancelled. Nothing was deleted.");
             return;
         }
+        bool alsoDebts = false;
+        if (!debts.empty())
+            alsoDebts = ui::confirm("Also clear all " + std::to_string(debts.size()) + " debt record(s)?",
+                                    "Choose n to keep your debts. They stay as notes and stop changing your balances.");
         FileManager::createBackup(TXN_FILE);
         FileManager::createBackup(SAVINGS_FILE);
         remember("clear all");
@@ -542,6 +639,20 @@ namespace
         savings.clear();
         saveTxns();
         saveSavings();
+        if (alsoDebts)
+        {
+            debts.clear();
+            debtPayments.clear();
+            saveDebts();
+        }
+        else if (!debts.empty())
+        {
+            // The money history is gone, so kept debts become plain notes (no wallet effect).
+            for (auto &d : debts) d.paymentMode.clear();
+            for (auto &p : debtPayments) p.paymentMode.clear();
+            saveDebts();
+            ui::hint("Your debts were kept as notes and no longer change your balances.");
+        }
         ui::success("All transactions were cleared.");
     }
 
@@ -553,7 +664,7 @@ namespace
             return;
         }
         const LedgerSnapshot snap = history.back();
-        const std::string problem = walletProblem(snap.transactions, snap.savings);
+        const std::string problem = walletProblem(snap.transactions, snap.savings, snap.debts, snap.debtPayments);
         if (!problem.empty())
         {
             ui::error("Cannot undo: " + problem);
@@ -561,9 +672,12 @@ namespace
         }
         txns = snap.transactions;
         savings = snap.savings;
+        debts = snap.debts;
+        debtPayments = snap.debtPayments;
         history.pop_back();
         saveTxns();
         saveSavings();
+        saveDebts();
         ui::success("Undid last " + snap.actionDescription + ".");
     }
 
@@ -571,8 +685,7 @@ namespace
     {
         ui::header("Balances By Payment Mode");
         ui::hint("Balance = income - expenses, then adjusted by money moved to or from the savings wallet.");
-        ui::showBalances(Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes),
-                         Analytics::computeSavingsBalance(savings), config.currencySymbol);
+        printBalances();
     }
 
     void savingsMenu()
@@ -591,8 +704,7 @@ namespace
             return;
         }
         const bool deposit = choice == 1;
-        ui::showBalances(Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes),
-                         Analytics::computeSavingsBalance(savings), config.currencySymbol);
+        printBalances();
         SavingsEntry e;
         e.direction = deposit ? SavingsDir::DEPOSIT : SavingsDir::WITHDRAW;
         e.paymentMode = ui::pickFromList(deposit ? "Take Money From Payment Mode" : "Return Money To Payment Mode",
@@ -604,7 +716,7 @@ namespace
         e.time = DateUtils::getCurrentTime();
         e.id = nextSavingsId();
 
-        const auto check = Analytics::validateSavingsTransfer(txns, savings, e, CHECK_EACH_MODE);
+        const auto check = Analytics::validateSavingsTransfer(withDebts(txns), savings, e, CHECK_EACH_MODE);
         std::string problem = check.allowed ? "" : check.errorMessage;
         if (problem.empty())
         {
@@ -695,7 +807,7 @@ namespace
             dueDate << month << '-' << std::setw(2) << std::setfill('0') << due;
             const Transaction t{nextTxnId(), dueDate.str(), DateUtils::getCurrentTime(), TxnType::EXPENSE,
                                 r.category, r.paymentMode, "recurring", r.title, r.amount};
-            const auto check = Analytics::validateTransactionBalance(txns, t, savings, "", CHECK_EACH_MODE);
+            const auto check = Analytics::validateTransactionBalance(withDebts(txns), t, savings, "", CHECK_EACH_MODE);
             std::vector<Transaction> trial = txns;
             trial.push_back(t);
             if (!check.allowed || !walletProblem(trial, savings).empty())
@@ -750,6 +862,342 @@ namespace
                                          "Type the number shown at the start of the line.");
             rules.erase(rules.begin() + (n - 1));
             saveRules();
+        }
+    }
+
+    // ---------------- Debts ----------------
+    const std::string TRACK_ONLY = "Track Only (Do Not Change My Balances)";
+
+    std::string nextPrefixedId(char prefix, const std::vector<std::string> &ids)
+    {
+        int highest = 0;
+        for (const auto &id : ids)
+            if (id.size() > 1)
+                highest = std::max(highest, std::atoi(id.c_str() + 1));
+        std::ostringstream os;
+        os << prefix << std::setw(4) << std::setfill('0') << highest + 1;
+        return os.str();
+    }
+
+    std::string nextDebtId()
+    {
+        std::vector<std::string> ids;
+        for (const auto &d : debts) ids.push_back(d.id);
+        return nextPrefixedId('D', ids);
+    }
+
+    std::string nextPaymentId()
+    {
+        std::vector<std::string> ids;
+        for (const auto &p : debtPayments) ids.push_back(p.id);
+        return nextPrefixedId('P', ids);
+    }
+
+    std::string capitalizeWords(std::string text)
+    {
+        bool startOfWord = true;
+        for (char &c : text)
+        {
+            if (std::isspace(static_cast<unsigned char>(c)))
+                startOfWord = true;
+            else if (startOfWord)
+            {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                startOfWord = false;
+            }
+        }
+        return text;
+    }
+
+    // Names of people who already have a debt, so the same friend is always spelled the same way.
+    std::string choosePerson()
+    {
+        std::vector<std::string> people;
+        for (const auto &d : debts)
+            addUnique(people, d.person);
+        while (true)
+        {
+            std::string name;
+            if (people.empty())
+                name = ui::readRequired("Person Name: ", "The friend or person involved in this debt, for example Ahmed.");
+            else
+                name = ui::pickFromList("Person", people, "Who is involved in this debt?", true, false,
+                                        "Type a number to pick someone you already track, or type a new name.");
+            if (name.size() > 25)
+            {
+                ui::error("Names can be at most 25 characters.");
+                continue;
+            }
+            return addUnique(people, capitalizeWords(name));
+        }
+    }
+
+    // Wallet used for a debt payment. "" = track only (balances are not changed).
+    std::string chooseDebtMode(const std::string &title)
+    {
+        std::vector<std::string> items = config.paymentModes;
+        items.push_back(TRACK_ONLY);
+        const std::string pick = ui::pickFromList(title, items,
+                                                  "Pick the wallet the money moved through, so your balances stay correct. Or choose Track Only to just keep a note.",
+                                                  false, false);
+        return pick == TRACK_ONLY ? "" : pick;
+    }
+
+    std::vector<DebtRecord>::iterator findDebt(const std::string &id)
+    {
+        return std::find_if(debts.begin(), debts.end(), [&](const DebtRecord &d) { return d.id == id; });
+    }
+
+    std::vector<DebtRecord> openDebts()
+    {
+        std::vector<DebtRecord> open;
+        for (const auto &d : debts)
+            if (debtOutstanding(d, debtPayments) > 0.005)
+                open.push_back(d);
+        return open;
+    }
+
+    // Asks for a debt ID. Returns debts.end() if cancelled or not found.
+    std::vector<DebtRecord>::iterator askDebt(bool openOnly)
+    {
+        std::string id = ui::readLine("Debt ID (Enter to cancel): ", "Copy the ID from the first column, for example D0002.");
+        if (id.empty())
+            return debts.end();
+        std::transform(id.begin(), id.end(), id.begin(), [](unsigned char ch) { return std::toupper(ch); });
+        const auto it = findDebt(id);
+        if (it == debts.end())
+        {
+            ui::error("No debt with that ID.");
+            return debts.end();
+        }
+        if (openOnly && debtOutstanding(*it, debtPayments) <= 0.005)
+        {
+            ui::warning("That debt is already settled.");
+            return debts.end();
+        }
+        return it;
+    }
+
+    void addDebt()
+    {
+        ui::header("Add Debt");
+        ui::showOptions({"I Lent Money (Someone Owes Me)", "I Borrowed Money (I Owe Someone)"});
+        DebtRecord d;
+        d.direction = ui::readInt("Type: ", 1, 2, "Choose who owes whom.") == 1 ? DebtDirection::LENT : DebtDirection::BORROWED;
+        const bool lent = d.direction == DebtDirection::LENT;
+        d.person = choosePerson();
+        d.amount = ui::readAmount("Amount: ", "Type only the number, without the currency name.");
+        d.paymentMode = chooseDebtMode(lent ? "Money Was Given From" : "Money Was Received Into");
+        d.date = ui::readDate("Date", today(), "The day the money changed hands (YYYY-MM-DD). Press Enter for today.");
+        d.dueDate = ui::readOptionalDate("Due Date (Optional): ", "The day it should be returned (YYYY-MM-DD). Press Enter if there is no fixed day.");
+        if (!d.dueDate.empty() && d.dueDate < d.date)
+        {
+            ui::warning("The due date is before the debt date, so it was ignored.");
+            d.dueDate.clear();
+        }
+        d.note = ui::readLine("Note: ", "Optional, for example: Bike repair. You may leave it empty.");
+        d.id = nextDebtId();
+
+        std::vector<DebtRecord> trial = debts;
+        trial.push_back(d);
+        const std::string problem = walletProblem(txns, savings, trial, debtPayments);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("The debt was NOT saved.");
+            return;
+        }
+        remember("debt");
+        debts.push_back(d);
+        saveDebts();
+        ui::success("Saved " + d.id + ": " + (lent ? d.person + " owes you " : "you owe " + d.person + " ") + fmt(d.amount));
+    }
+
+    // Records a full or partial repayment. A debt that reaches zero is settled automatically.
+    void recordRepayment()
+    {
+        ui::header("Record Repayment");
+        const auto open = openDebts();
+        if (open.empty())
+        {
+            ui::warning("There are no open debts.");
+            return;
+        }
+        ui::showDebts(open, debtPayments, config.currencySymbol, today());
+        const auto it = askDebt(true);
+        if (it == debts.end())
+            return;
+        const bool lent = it->direction == DebtDirection::LENT;
+        const double left = debtOutstanding(*it, debtPayments);
+        ui::hint((lent ? it->person + " still owes you " : "You still owe " + it->person + " ") + fmt(left) + ".");
+
+        DebtPayment p;
+        p.debtId = it->id;
+        p.amount = ui::readAmountMax("Amount Paid Back (Or Type All): ", left,
+                                     lent ? "How much " + it->person + " gave back. Type all if everything was returned."
+                                          : "How much you paid back. Type all to pay the full remaining amount.");
+        p.paymentMode = chooseDebtMode(lent ? "Money Was Received Into" : "Money Was Paid From");
+        p.date = ui::readDate("Date", today(), "The day the money was returned (YYYY-MM-DD). Press Enter for today.");
+        p.note = ui::readLine("Note: ", "Optional. You may leave it empty.");
+        p.id = nextPaymentId();
+
+        std::vector<DebtPayment> trial = debtPayments;
+        trial.push_back(p);
+        const std::string problem = walletProblem(txns, savings, debts, trial);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("The repayment was NOT saved.");
+            return;
+        }
+        remember("repayment");
+        debtPayments.push_back(p);
+        saveDebts();
+        const double remaining = left - p.amount;
+        if (remaining <= 0.005)
+            ui::success("Debt " + it->id + " with " + it->person + " is fully settled.");
+        else
+            ui::success("Saved " + p.id + ". Still open: " + fmt(remaining));
+    }
+
+    // Closes the rest of a debt without any money moving (for example, you forgive a friend).
+    void writeOffDebt()
+    {
+        ui::header("Write Off Remaining Amount");
+        ui::hint("Use this when the rest of a debt is forgiven. No money moves, so your balances stay the same.");
+        const auto open = openDebts();
+        if (open.empty())
+        {
+            ui::warning("There are no open debts.");
+            return;
+        }
+        ui::showDebts(open, debtPayments, config.currencySymbol, today());
+        const auto it = askDebt(true);
+        if (it == debts.end())
+            return;
+        const double left = debtOutstanding(*it, debtPayments);
+        if (!ui::confirm("Write off " + fmt(left) + " of " + it->id + " (" + it->person + ")?"))
+            return;
+        DebtPayment p{nextPaymentId(), it->id, today(), left, "", "Written off"};
+        remember("write-off");
+        debtPayments.push_back(p);
+        saveDebts();
+        ui::success("Debt " + it->id + " is closed.");
+    }
+
+    void showDebtHistory()
+    {
+        ui::header("Repayment History");
+        const auto it = askDebt(false);
+        if (it != debts.end())
+            ui::showDebtPayments(*it, debtPayments, config.currencySymbol);
+    }
+
+    // Removes debts that are fully repaid. Their wallet effect cancels out, so balances do not change.
+    void clearSettledDebts()
+    {
+        ui::header("Clear Settled Debts");
+        std::vector<DebtRecord> keepDebts;
+        std::set<std::string> removedIds;
+        for (const auto &d : debts)
+        {
+            if (debtOutstanding(d, debtPayments) <= 0.005)
+                removedIds.insert(d.id);
+            else
+                keepDebts.push_back(d);
+        }
+        if (removedIds.empty())
+        {
+            ui::warning("There are no settled debts to clear.");
+            return;
+        }
+        if (!ui::confirm("Remove " + std::to_string(removedIds.size()) + " settled debt(s) and their repayments?",
+                         "Open debts are not touched. You can bring them back with 'Undo last change'."))
+            return;
+        std::vector<DebtPayment> keepPays;
+        for (const auto &p : debtPayments)
+            if (!removedIds.count(p.debtId))
+                keepPays.push_back(p);
+        const std::string problem = walletProblem(txns, savings, keepDebts, keepPays);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            return;
+        }
+        remember("clear settled debts");
+        debts = keepDebts;
+        debtPayments = keepPays;
+        saveDebts();
+        ui::success("Settled debts were cleared.");
+    }
+
+    // Deletes a debt that was entered by mistake, together with its repayments.
+    void deleteDebt()
+    {
+        ui::header("Delete Debt");
+        ui::showDebts(debts, debtPayments, config.currencySymbol, today());
+        const auto it = askDebt(false);
+        if (it == debts.end())
+            return;
+        const std::string id = it->id;
+        if (!ui::confirm("Delete " + id + " (" + it->person + ") and all its repayments?",
+                         "This also removes its effect on your balances. You can bring it back with 'Undo last change'."))
+            return;
+        std::vector<DebtRecord> keepDebts;
+        for (const auto &d : debts)
+            if (d.id != id)
+                keepDebts.push_back(d);
+        std::vector<DebtPayment> keepPays;
+        for (const auto &p : debtPayments)
+            if (p.debtId != id)
+                keepPays.push_back(p);
+        const std::string problem = walletProblem(txns, savings, keepDebts, keepPays);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("Nothing was deleted.");
+            return;
+        }
+        remember("delete debt");
+        debts = keepDebts;
+        debtPayments = keepPays;
+        saveDebts();
+        ui::success("Deleted " + id + ".");
+    }
+
+    void debtMenu()
+    {
+        ui::header("Debts");
+        ui::hint("Keep track of money you lent to friends or borrowed from them. Repayments clear a debt step by step.");
+        ui::showDebts(openDebts(), debtPayments, config.currencySymbol, today());
+        std::cout << "\n";
+        ui::showOptions({"Add Debt", "Record Repayment", "View All Debts (Including Settled)", "Repayment History",
+                         "Write Off Remaining Amount", "Clear Settled Debts", "Delete Debt"}, "Back");
+        switch (ui::readInt("Choice: ", 0, 7, "Type the number of what you want to do."))
+        {
+        case 1: addDebt(); break;
+        case 2: recordRepayment(); break;
+        case 3: ui::header("All Debts"); ui::showDebts(debts, debtPayments, config.currencySymbol, today()); break;
+        case 4: showDebtHistory(); break;
+        case 5: writeOffDebt(); break;
+        case 6: clearSettledDebts(); break;
+        case 7: deleteDebt(); break;
+        default: break;
+        }
+    }
+
+    // Startup reminder for debts that are due today or late.
+    void debtReminders()
+    {
+        for (const auto &d : debts)
+        {
+            const double left = debtOutstanding(d, debtPayments);
+            if (left <= 0.005 || d.dueDate.empty() || d.dueDate > today())
+                continue;
+            const bool lent = d.direction == DebtDirection::LENT;
+            const std::string when = d.dueDate == today() ? "is due today" : "was due on " + d.dueDate;
+            ui::warning("Reminder: " + (lent ? d.person + " should return " + fmt(left) : "you should pay " + d.person + " " + fmt(left)) +
+                        " (" + d.id + ", " + when + ").");
         }
     }
 
@@ -859,6 +1307,8 @@ namespace
                            int n = 0;
                            for (const auto &t : txns) n += sameText(t.paymentMode, name);
                            for (const auto &s : savings) n += sameText(s.paymentMode, name);
+                           for (const auto &d : debts) n += sameText(d.paymentMode, name);
+                           for (const auto &p : debtPayments) n += sameText(p.paymentMode, name);
                            for (const auto &r : rules) n += sameText(r.paymentMode, name);
                            return n;
                        },
@@ -891,7 +1341,7 @@ namespace
     std::string statusLine()
     {
         return "Today " + today() + "   |   " + std::to_string(txns.size()) + " Records   |   Balance " +
-               fmt(Analytics::computeAvailableBalance(txns, savings)) + "   |   Savings " +
+               fmt(Analytics::computeAvailableBalance(withDebts(txns), savings)) + "   |   Savings " +
                fmt(Analytics::computeSavingsBalance(savings));
     }
 
@@ -949,11 +1399,12 @@ int main(int argc, char *argv[])
 
     FileManager::weeklyBackupIfDue();
     processRecurring();
+    debtReminders();
 
     while (true)
     {
         ui::showMenu(statusLine());
-        const int choice = ui::readInt("Choice: ", 0, 15, "Type the number of what you want to do. 0 closes the program.");
+        const int choice = ui::readInt("Choice: ", 0, 16, "Type the number of what you want to do. 0 closes the program.");
         switch (choice)
         {
         case 0: return 0;
@@ -980,8 +1431,9 @@ int main(int argc, char *argv[])
         case 11: savingsMenu(); break;
         case 12: budgetMenu(); break;
         case 13: recurringMenu(); break;
-        case 14: settings(); break;
-        case 15: clearAll(); break;
+        case 14: debtMenu(); break;
+        case 15: settings(); break;
+        case 16: clearAll(); break;
         }
         ui::pause();
         ui::clearScreen();

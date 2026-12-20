@@ -94,8 +94,8 @@ namespace
     std::string col(double v)
     {
         std::string s = grouped(v);
-        if (s.size() < 14)
-            s = std::string(14 - s.size(), ' ') + s;
+        if (s.size() < 13)
+            s = std::string(13 - s.size(), ' ') + s;
         return s;
     }
 
@@ -259,6 +259,46 @@ namespace ConsoleUI
         }
     }
 
+    std::string readOptionalDate(const std::string &prompt, const std::string &hintText)
+    {
+        std::string h = hintText;
+        while (true)
+        {
+            const std::string s = readLine(prompt, h);
+            h.clear();
+            if (s.empty() || DateUtils::isValidDate(s))
+                return s;
+            error("Use a real date as YYYY-MM-DD, or press Enter to skip.");
+        }
+    }
+
+    double readAmountMax(const std::string &prompt, double maxValue, const std::string &hintText)
+    {
+        std::string h = hintText;
+        while (true)
+        {
+            const std::string s = readLine(prompt, h);
+            h.clear();
+            std::string low = s;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            if (low == "all")
+                return maxValue;
+            std::istringstream in(s);
+            double value;
+            char extra;
+            if (in >> value && !(in >> extra) && std::isfinite(value) && value >= 0.01)
+            {
+                if (value > maxValue + 0.005)
+                {
+                    error("The amount cannot be more than " + grouped(maxValue) + ".");
+                    continue;
+                }
+                return std::round(value * 100.0) / 100.0;
+            }
+            error("Enter an amount such as 500, or type all.");
+        }
+    }
+
     bool confirm(const std::string &prompt, const std::string &hintText)
     {
         std::string s = readLine(prompt + " (y/N): ", hintText);
@@ -374,25 +414,126 @@ namespace ConsoleUI
     }
 
     void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
-                      const std::string &currency)
+                      const std::string &currency, const std::map<std::string, double> &debtNet)
     {
-        const std::string line(90, '-');
+        const std::string line(98, '-');
         std::cout << paint("Amounts in " + currency, Color::GRAY) << "\n" << paint(line, Color::GRAY) << "\n"
-                  << paint(fit("Payment Mode", 20) + rjust("Income", 14) + rjust("Expense", 14) + rjust("To Savings", 14) +
-                               rjust("From Savings", 14) + rjust("Balance", 14), Color::BOLD)
+                  << paint(fit("Payment Mode", 20) + rjust("Income", 13) + rjust("Expense", 13) + rjust("To Savings", 13) +
+                               rjust("From Savings", 13) + rjust("Debts", 13) + rjust("Balance", 13), Color::BOLD)
                   << "\n" << paint(line, Color::GRAY) << "\n";
         double total = 0;
         for (const auto &m : modes)
         {
             total += m.balance;
+            double net = 0;
+            bool hasNet = false;
+            for (const auto &kv : debtNet)
+                if (kv.first == m.paymentMode)
+                {
+                    net = kv.second;
+                    hasNet = true;
+                }
             std::cout << fit(m.paymentMode, 20) << col(m.totalIncome) << col(m.totalExpense)
                       << col(m.savingsDeposited) << col(m.savingsWithdrawn)
+                      << (hasNet ? col(net) : rjust("-", 13))
                       << paint(col(m.balance), m.balance < -0.005 ? Color::RED : Color::GREEN) << "\n";
         }
         std::cout << paint(line, Color::GRAY) << "\n"
-                  << fit("All Payment Modes", 20) << std::string(56, ' ') << col(total) << "\n"
-                  << fit("Savings Wallet", 20) << std::string(56, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
-                  << fit("Total Money", 20) << std::string(56, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
+                  << fit("All Payment Modes", 20) << std::string(65, ' ') << col(total) << "\n"
+                  << fit("Savings Wallet", 20) << std::string(65, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
+                  << fit("Total Money", 20) << std::string(65, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
+    }
+
+    void showDebts(const std::vector<DebtRecord> &debts, const std::vector<DebtPayment> &payments,
+                   const std::string &currency, const std::string &today)
+    {
+        if (debts.empty())
+        {
+            warning("No debts to show.");
+            return;
+        }
+        const std::string line(91, '-');
+        std::cout << paint(line, Color::GRAY) << "\n"
+                  << paint(cell("ID", 7) + cell("Person", 13) + cell("Direction", 13) + cell("Due Date", 11) +
+                               rjust("Amount", 13) + rjust("Paid", 13) + rjust("Left", 13) + "  Status",
+                           Color::BOLD)
+                  << "\n" << paint(line, Color::GRAY) << "\n";
+
+        double theyOweMe = 0, iOweThem = 0;
+        std::vector<std::pair<std::string, double>> byPerson; // net per person, in order of first appearance
+        for (const DebtRecord &d : debts)
+        {
+            const double paid = debtPaidAmount(d.id, payments);
+            const double left = debtOutstanding(d, payments);
+            const bool lent = d.direction == DebtDirection::LENT;
+            const bool settled = left <= 0.005;
+            const bool overdue = !settled && !d.dueDate.empty() && d.dueDate < today;
+            const char *status = settled ? "Settled" : overdue ? "Overdue" : paid > 0.005 ? "Part Paid" : "Open";
+            const Color color = settled ? Color::GREEN : overdue ? Color::RED : paid > 0.005 ? Color::YELLOW : Color::BOLD;
+
+            std::cout << cell(d.id, 7) << cell(d.person, 13) << cell(lent ? "They Owe Me" : "I Owe Them", 13)
+                      << cell(d.dueDate.empty() ? "-" : d.dueDate, 11) << col(d.amount) << col(paid) << col(left) << "  "
+                      << paint(status, color) << "\n";
+
+            if (!settled)
+            {
+                (lent ? theyOweMe : iOweThem) += left;
+                std::string key = d.person;
+                std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return std::tolower(ch); });
+                auto it = std::find_if(byPerson.begin(), byPerson.end(), [&](const auto &p) {
+                    std::string k = p.first;
+                    std::transform(k.begin(), k.end(), k.begin(), [](unsigned char ch) { return std::tolower(ch); });
+                    return k == key;
+                });
+                if (it == byPerson.end())
+                    byPerson.push_back({d.person, lent ? left : -left});
+                else
+                    it->second += lent ? left : -left;
+            }
+        }
+        std::cout << paint(line, Color::GRAY) << "\n"
+                  << "They Owe Me: " << paint(money(theyOweMe, currency), Color::GREEN)
+                  << "   |   I Owe Them: " << paint(money(iOweThem, currency), Color::RED)
+                  << "   |   Net: " << paint(money(theyOweMe - iOweThem, currency),
+                                              theyOweMe - iOweThem < -0.005 ? Color::RED : Color::BOLD)
+                  << "\n";
+        if (!byPerson.empty())
+        {
+            std::cout << "\n" << paint("By Person", Color::BOLD) << "\n";
+            for (const auto &p : byPerson)
+            {
+                if (p.second > 0.005)
+                    std::cout << "  " << p.first << " owes you " << paint(money(p.second, currency), Color::GREEN) << "\n";
+                else if (p.second < -0.005)
+                    std::cout << "  You owe " << p.first << " " << paint(money(-p.second, currency), Color::RED) << "\n";
+                else
+                    std::cout << "  " << p.first << ": all square\n";
+            }
+        }
+    }
+
+    void showDebtPayments(const DebtRecord &debt, const std::vector<DebtPayment> &payments,
+                          const std::string &currency)
+    {
+        const bool lent = debt.direction == DebtDirection::LENT;
+        std::cout << paint(debt.id + "  " + debt.person + (lent ? " owes you " : "  you owe them  ") +
+                               money(debt.amount, currency), Color::BOLD)
+                  << (debt.note.empty() ? "" : "   (" + debt.note + ")") << "\n"
+                  << "Paid so far: " << money(debtPaidAmount(debt.id, payments), currency)
+                  << "   |   Left: " << money(debtOutstanding(debt, payments), currency) << "\n";
+        bool any = false;
+        for (const DebtPayment &p : payments)
+        {
+            if (p.debtId != debt.id)
+                continue;
+            if (!any)
+                std::cout << paint(cell("ID", 7) + cell("Date", 11) + rjust("Amount", 13) + "  " + cell("Wallet", 16) + "Note", Color::BOLD) << "\n";
+            any = true;
+            std::cout << cell(p.id, 7) << cell(p.date, 11) << col(p.amount) << "  "
+                      << cell(p.paymentMode.empty() ? "Not Linked" : p.paymentMode, 16) << p.note << "\n";
+        }
+        if (!any)
+            warning("No repayments recorded yet.");
     }
 
     void showSavingsSummary(const Analytics::SavingsStats &s, const std::string &currency)
@@ -504,10 +645,11 @@ namespace ConsoleUI
                             {option(11, "Savings Wallet"), false},
                             {option(12, "Budgets"), false},
                             {option(13, "Recurring Payments"), false},
+                            {option(14, "Debts"), false},
                             {"", false},
                             {"  System", true},
-                            {option(14, "Settings"), false},
-                            {option(15, "Clear All Transactions"), false},
+                            {option(15, "Settings"), false},
+                            {option(16, "Clear All Transactions"), false},
                             {option(0, "Exit"), false}};
         const std::size_t rows = std::max(left.size(), right.size());
         for (std::size_t i = 0; i < rows; ++i)

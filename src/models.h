@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -60,6 +61,33 @@ struct SavingsEntry {
     std::string note;
 };
 
+// NEW: debts between you and other people.
+enum class DebtDirection {
+    LENT,     // you gave money: the other person owes you
+    BORROWED  // you took money: you owe the other person
+};
+
+struct DebtRecord {
+    std::string id;           // D0001
+    std::string person;       // name of the friend
+    DebtDirection direction = DebtDirection::LENT;
+    double amount = 0.0;      // original amount
+    std::string paymentMode;  // wallet the money moved through ("" = track only, balances unchanged)
+    std::string date;
+    std::string dueDate;      // optional, "" = no fixed date
+    std::string note;
+};
+
+// One repayment (full or partial) of a debt.
+struct DebtPayment {
+    std::string id;           // P0001
+    std::string debtId;
+    std::string date;
+    double amount = 0.0;
+    std::string paymentMode;  // wallet used ("" = not linked to a wallet)
+    std::string note;
+};
+
 struct CategoryBudget {
     std::string category;
     double monthlyLimit = 0.0;
@@ -102,6 +130,8 @@ struct LedgerSnapshot {
     std::vector<Transaction> transactions;
     std::string actionDescription;
     std::vector<SavingsEntry> savings; // NEW: undo also restores savings transfers
+    std::vector<DebtRecord> debts;            // NEW: undo also restores debts
+    std::vector<DebtPayment> debtPayments;
 };
 
 struct FilterCriteria {
@@ -163,4 +193,28 @@ inline std::string savingsDirToString(SavingsDir d) {
 
 inline SavingsDir stringToSavingsDir(const std::string& s) {
     return (s == "WITHDRAW") ? SavingsDir::WITHDRAW : SavingsDir::DEPOSIT;
+}
+
+inline std::string debtDirectionToString(DebtDirection d) {
+    return (d == DebtDirection::BORROWED) ? "BORROWED" : "LENT";
+}
+
+inline DebtDirection stringToDebtDirection(const std::string& s) {
+    return (s == "BORROWED") ? DebtDirection::BORROWED : DebtDirection::LENT;
+}
+
+// How much of a debt has been paid back so far.
+inline double debtPaidAmount(const std::string& debtId, const std::vector<DebtPayment>& payments) {
+    double paid = 0.0;
+    for (const auto& p : payments) {
+        if (p.debtId == debtId) {
+            paid += p.amount;
+        }
+    }
+    return paid;
+}
+
+// How much is still open (never below zero).
+inline double debtOutstanding(const DebtRecord& d, const std::vector<DebtPayment>& payments) {
+    return std::max(0.0, d.amount - debtPaidAmount(d.id, payments));
 }
