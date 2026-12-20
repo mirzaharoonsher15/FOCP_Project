@@ -7,8 +7,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 
 namespace ui = ConsoleUI;
@@ -18,16 +20,19 @@ using FileManager::CsvRow;
 namespace
 {
     const std::string TXN_FILE = "data/transactions.csv";
+    const std::string SAVINGS_FILE = "data/savings.csv";
     const std::string BUDGET_FILE = "data/budgets.csv";
     const std::string RULE_FILE = "data/recurring.csv";
     const std::string CONFIG_FILE = "data/config.csv";
 
     std::vector<Transaction> txns;
+    std::vector<SavingsEntry> savings; // transfers to/from the separate savings wallet
     std::vector<CategoryBudget> budgets;
     std::vector<RecurringRule> rules;
     std::vector<LedgerSnapshot> history; // for undo
     AppConfig config;
 
+    std::string fmt(double v) { return ui::money(v, config.currencySymbol); }
     std::string today() { return DateUtils::getCurrentDate(); }
     std::string thisMonth() { return DateUtils::getYearMonth(today()); }
 
@@ -67,6 +72,36 @@ namespace
         return name;
     }
 
+    // ---------------- Balance safety ----------------
+    // true  = every payment mode keeps its own balance and cannot go below zero.
+    // false = only the total balance (all modes together) is checked.
+    const bool CHECK_EACH_MODE = true;
+
+    // Last safety net, used after Analytics' own checks. It refuses any change that pushes a wallet
+    // below zero. A wallet that is already negative (old data) may stay as it is, but not get worse.
+    std::string walletProblem(const std::vector<Transaction> &newTxns, const std::vector<SavingsEntry> &newSavings)
+    {
+        auto worse = [](double now, double before) { return now < -0.005 && now < before - 0.005; };
+        if (worse(Analytics::computeAvailableBalance(newTxns, newSavings), Analytics::computeAvailableBalance(txns, savings)))
+            return "The total balance would go below zero.";
+        if (worse(Analytics::computeSavingsBalance(newSavings), Analytics::computeSavingsBalance(savings)))
+            return "The savings wallet would go below zero.";
+        if (CHECK_EACH_MODE)
+        {
+            const auto before = Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes);
+            for (const auto &a : Analytics::computeAllPaymentModeBalances(newTxns, newSavings, config.paymentModes))
+            {
+                double old = 0;
+                for (const auto &b : before)
+                    if (sameText(b.paymentMode, a.paymentMode))
+                        old = b.balance;
+                if (worse(a.balance, old))
+                    return "Not enough balance in " + a.paymentMode + " (it would become " + fmt(a.balance) + ").";
+            }
+        }
+        return "";
+    }
+
     // ---------------- Loading and saving ----------------
     void saveTxns()
     {
@@ -101,9 +136,21 @@ namespace
                   {"pinEnabled", config.pinEnabled ? "1" : "0"},
                   {"pinHash", std::to_string(config.pinHash)},
                   {"sort", std::to_string(static_cast<int>(config.defaultSort))}};
-        for (const auto &c : config.categories) // one row per category
+        for (const auto &c : config.categories) // one row per list entry
             d.push_back({"category", c});
+        for (const auto &k : config.keywords)
+            d.push_back({"keyword", k});
+        for (const auto &p : config.paymentModes)
+            d.push_back({"mode", p});
         FileManager::saveCsv(CONFIG_FILE, d);
+    }
+
+    void saveSavings()
+    {
+        CsvData d{{"ID", "Date", "Time", "Direction", "PaymentMode", "Amount", "Note"}};
+        for (const auto &s : savings)
+            d.push_back({s.id, s.date, s.time, savingsDirToString(s.direction), s.paymentMode, num(s.amount), s.note});
+        FileManager::saveCsv(SAVINGS_FILE, d);
     }
 
     // Reads a CSV file and passes each data row to "use". Bad rows are skipped,
@@ -139,21 +186,27 @@ namespace
 
     void loadAll()
     {
-        std::vector<std::string> savedCategories;
+        std::vector<std::string> savedCategories, savedKeywords, savedModes;
         loadRows(CONFIG_FILE, 2, [&](const CsvRow &r) {
             if (r[0] == "currency") config.currencySymbol = r[1];
             else if (r[0] == "pinEnabled") config.pinEnabled = r[1] == "1";
             else if (r[0] == "pinHash") config.pinHash = static_cast<uint32_t>(std::stoul(r[1]));
             else if (r[0] == "sort")
                 config.defaultSort = static_cast<SortField>(std::max(0, std::min(5, std::stoi(r[1]))));
-            else if (r[0] == "category" && !r[1].empty())
-                addUnique(savedCategories, r[1]);
+            else if (r[0] == "category" && !r[1].empty()) addUnique(savedCategories, r[1]);
+            else if (r[0] == "keyword" && !r[1].empty()) addUnique(savedKeywords, r[1]);
+            else if (r[0] == "mode" && !r[1].empty() && !sameText(r[1], SAVINGS_WALLET)) addUnique(savedModes, r[1]);
         });
-        if (!savedCategories.empty())
-            config.categories = savedCategories; // otherwise the default list from models.h is used
+        // Empty lists mean "not saved yet": the defaults from models.h are used.
+        if (!savedCategories.empty()) config.categories = savedCategories;
+        if (!savedKeywords.empty()) config.keywords = savedKeywords;
+        if (!savedModes.empty()) config.paymentModes = savedModes;
 
         loadRows(TXN_FILE, 9, [](const CsvRow &r) {
             txns.push_back({r[0], r[1], r[2], stringToTxnType(r[3]), r[4], r[5], r[6], r[7], std::stod(r[8])});
+        });
+        loadRows(SAVINGS_FILE, 7, [](const CsvRow &r) {
+            savings.push_back({r[0], r[1], r[2], stringToSavingsDir(r[3]), r[4], std::stod(r[5]), r[6]});
         });
         loadRows(BUDGET_FILE, 3, [](const CsvRow &r) {
             budgets.push_back({r[0], std::stod(r[1]), std::stod(r[2])});
@@ -162,17 +215,22 @@ namespace
             rules.push_back({r[0], r[1], r[2], r[3], std::stod(r[4]), std::stoi(r[5]), r[6]});
         });
 
-        // Old data may use categories that are not in the list yet: add them, and
-        // unify spelling so "food" and "Food" are counted as one category.
+        // Old data may use categories or payment modes that are not in the lists yet: add them,
+        // and unify spelling so "food" and "Food" count as one.
         for (auto &t : txns)
-            if (!t.category.empty())
-                t.category = addUnique(config.categories, t.category);
+        {
+            if (!t.category.empty()) t.category = addUnique(config.categories, t.category);
+            if (!t.paymentMode.empty()) t.paymentMode = addUnique(config.paymentModes, t.paymentMode);
+        }
+        for (auto &s : savings)
+            if (!s.paymentMode.empty()) s.paymentMode = addUnique(config.paymentModes, s.paymentMode);
         for (auto &b : budgets)
-            if (!b.category.empty())
-                b.category = addUnique(config.categories, b.category);
+            if (!b.category.empty()) b.category = addUnique(config.categories, b.category);
         for (auto &r : rules)
-            if (!r.category.empty())
-                r.category = addUnique(config.categories, r.category);
+        {
+            if (!r.category.empty()) r.category = addUnique(config.categories, r.category);
+            if (!r.paymentMode.empty()) r.paymentMode = addUnique(config.paymentModes, r.paymentMode);
+        }
     }
 
     // ---------------- Transactions ----------------
@@ -187,9 +245,20 @@ namespace
         return os.str();
     }
 
+    std::string nextSavingsId()
+    {
+        int highest = 0;
+        for (const auto &s : savings)
+            if (s.id.size() > 1)
+                highest = std::max(highest, std::atoi(s.id.c_str() + 1));
+        std::ostringstream os;
+        os << 'S' << std::setw(4) << std::setfill('0') << highest + 1;
+        return os.str();
+    }
+
     void remember(const std::string &action)
     {
-        history.push_back({txns, action});
+        history.push_back({txns, action, savings});
         if (history.size() > 20)
             history.erase(history.begin());
     }
@@ -220,13 +289,58 @@ namespace
         }
     }
 
-    std::string chooseMode()
+    // Payment mode list. The user picks a number or types a new mode, which is saved in config.csv.
+    std::string chooseMode(const std::string &title = "Payment mode")
     {
-        const auto &m = config.paymentModes;
-        ui::hint("The wallet or account the money moves through. Type the number of your choice.");
-        for (std::size_t i = 0; i < m.size(); ++i)
-            std::cout << "  " << i + 1 << ". " << m[i] << "\n";
-        return m[ui::readInt("Payment mode: ", 1, static_cast<int>(m.size())) - 1];
+        while (true)
+        {
+            std::string p = ui::pickFromList(title, config.paymentModes,
+                                             "The wallet or account the money moves through. Each mode keeps its own balance.",
+                                             true, false);
+            if (p.size() > 20)
+            {
+                ui::error("Payment mode names can be at most 20 characters.");
+                continue;
+            }
+            if (sameText(p, SAVINGS_WALLET))
+            {
+                ui::error("'Savings' is the separate savings wallet. Use menu 14 to move money there.");
+                continue;
+            }
+            p[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(p[0])));
+            const std::size_t before = config.paymentModes.size();
+            p = addUnique(config.paymentModes, p);
+            if (config.paymentModes.size() != before)
+            {
+                saveConfig();
+                ui::success("New payment mode added to your list: " + p);
+            }
+            return p;
+        }
+    }
+
+    // Keyword list. The user picks numbers and/or types new words, which are saved in config.csv.
+    std::string chooseTags()
+    {
+        const auto picked = ui::pickMultiple("Keywords (tags)", config.keywords,
+                                             "Keywords help you find this transaction later. You may leave it empty.");
+        std::string joined;
+        bool added = false;
+        for (std::string k : picked)
+        {
+            if (k.size() > 20)
+                k.resize(20);
+            const std::size_t before = config.keywords.size();
+            const std::string name = addUnique(config.keywords, lower(k));
+            added = added || config.keywords.size() != before;
+            joined += (joined.empty() ? "" : "; ") + name;
+        }
+        if (added)
+        {
+            saveConfig();
+            ui::success("New keyword(s) added to your list.");
+        }
+        return joined;
     }
 
     // Asks for every field; used by both add and edit.
@@ -239,7 +353,7 @@ namespace
         t.paymentMode = chooseMode();
         t.date = ui::readDate("Date", t.date, "Type the date as YYYY-MM-DD, or press Enter to use the date in brackets.");
         t.description = ui::readLine("Description: ", "A short note to remember what this was. You may leave it empty.");
-        t.tags = ui::readLine("Tags (optional): ", "Words to find this transaction later, for example: urgent, family. You may leave it empty.");
+        t.tags = chooseTags();
     }
 
     void addTransaction()
@@ -249,41 +363,264 @@ namespace
         t.date = today();
         t.time = DateUtils::getCurrentTime();
         fillTransaction(t);
-        remember("add");
         t.txnId = nextTxnId();
+
+        const auto check = Analytics::validateTransactionBalance(txns, t, savings, "", CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : check.errorMessage;
+        if (problem.empty())
+        {
+            std::vector<Transaction> trial = txns;
+            trial.push_back(t);
+            problem = walletProblem(trial, savings);
+        }
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::hint("Add income to this payment mode first, or choose another mode.");
+            ui::warning("The transaction was NOT saved.");
+            return;
+        }
+        remember("add");
         txns.push_back(t);
         saveTxns();
         ui::success("Added " + t.txnId);
     }
 
-    void editOrDelete(bool deleting)
+    std::vector<Transaction>::iterator findTxn(const std::string &id)
     {
+        return std::find_if(txns.begin(), txns.end(), [&](const Transaction &t) { return t.txnId == id; });
+    }
+
+    void editTransaction()
+    {
+        ui::header("Edit transaction");
         ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
-        const std::string id = ui::readLine("Transaction ID (Enter to cancel): ", "Copy the ID from the first column of the table, for example T0003.");
+        std::string id = ui::readLine("Transaction ID (Enter to cancel): ",
+                                      "Copy the ID from the first column of the table, for example T0003. You will be asked every field again.");
         if (id.empty())
             return;
-        auto it = std::find_if(txns.begin(), txns.end(), [&](const Transaction &t) { return t.txnId == id; });
+        std::transform(id.begin(), id.end(), id.begin(), [](unsigned char ch) { return std::toupper(ch); });
+        auto it = findTxn(id);
         if (it == txns.end())
         {
             ui::error("No transaction with that ID.");
             return;
         }
-        if (deleting)
+        Transaction changed = *it;
+        fillTransaction(changed);
+
+        const auto check = Analytics::validateTransactionBalance(txns, changed, savings, id, CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : check.errorMessage;
+        if (problem.empty())
         {
-            if (!ui::confirm("Delete " + id + "?", "This removes the transaction. You can bring it back with Undo in the menu."))
+            std::vector<Transaction> trial = txns;
+            trial[static_cast<std::size_t>(it - txns.begin())] = changed;
+            problem = walletProblem(trial, savings);
+        }
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("Nothing was changed.");
+            return;
+        }
+        remember("edit");
+        *it = changed;
+        saveTxns();
+        ui::success("Updated " + id);
+    }
+
+    // Delete one, several or a whole group of transactions (the user chooses how to select them).
+    void deleteTransactions()
+    {
+        ui::header("Delete transactions");
+        ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+        if (txns.empty())
+            return;
+        std::cout << "1. Delete selected IDs\n2. Delete everything in one category\n"
+                     "3. Delete a date range\n4. Delete everything for one payment mode\n0. Back\n";
+        const int choice = ui::readInt("Choice: ", 0, 4, "Choose how to select the transactions. You can check the list before anything is deleted.");
+        std::vector<bool> mark(txns.size(), false);
+
+        if (choice == 1)
+        {
+            const auto ids = ui::readIdList("IDs: ", "Separate IDs with commas or spaces. Use a dash for a range, for example T0001, T0004-T0007");
+            if (ids.empty())
                 return;
-            remember("delete");
-            txns.erase(it);
+            const std::set<std::string> wanted(ids.begin(), ids.end());
+            for (std::size_t i = 0; i < txns.size(); ++i)
+                mark[i] = wanted.count(txns[i].txnId) > 0;
+            for (const auto &id : wanted)
+                if (findTxn(id) == txns.end())
+                    ui::warning(id + " does not exist and was skipped.");
+        }
+        else if (choice == 2)
+        {
+            const std::string c = ui::pickFromList("Which category?", config.categories, "", false, true);
+            if (c.empty())
+                return;
+            for (std::size_t i = 0; i < txns.size(); ++i)
+                mark[i] = sameText(txns[i].category, c);
+        }
+        else if (choice == 3)
+        {
+            const std::string from = ui::readDate("From", today(), "First day to delete (YYYY-MM-DD).");
+            const std::string to = ui::readDate("To", today(), "Last day to delete (YYYY-MM-DD). This day is included.");
+            for (std::size_t i = 0; i < txns.size(); ++i)
+                mark[i] = txns[i].date >= from && txns[i].date <= to;
+        }
+        else if (choice == 4)
+        {
+            const std::string p = ui::pickFromList("Which payment mode?", config.paymentModes, "", false, true);
+            if (p.empty())
+                return;
+            for (std::size_t i = 0; i < txns.size(); ++i)
+                mark[i] = sameText(txns[i].paymentMode, p);
         }
         else
+            return;
+
+        std::vector<Transaction> doomed, kept;
+        for (std::size_t i = 0; i < txns.size(); ++i)
+            (mark[i] ? doomed : kept).push_back(txns[i]);
+        if (doomed.empty())
         {
-            Transaction changed = *it;
-            fillTransaction(changed);
-            remember("edit");
-            *it = changed;
+            ui::warning("Nothing matched.");
+            return;
         }
+        ui::showTransactions(doomed, config.currencySymbol);
+        if (!ui::confirm("Delete these " + std::to_string(doomed.size()) + " transaction(s)?",
+                         "You can bring them back with 'Undo last change' in the menu."))
+            return;
+
+        // Check one by one. Expenses go first, because deleting an expense can only raise a balance.
+        std::stable_partition(doomed.begin(), doomed.end(), [](const Transaction &t) { return t.type == TxnType::EXPENSE; });
+        std::vector<Transaction> work = txns;
+        std::string problem;
+        for (const auto &d : doomed)
+        {
+            const auto check = Analytics::validateTransactionDeletion(work, d.txnId, savings, CHECK_EACH_MODE);
+            if (!check.allowed)
+            {
+                problem = check.errorMessage;
+                break;
+            }
+            work.erase(std::remove_if(work.begin(), work.end(), [&](const Transaction &t) { return t.txnId == d.txnId; }), work.end());
+        }
+        if (problem.empty())
+            problem = walletProblem(kept, savings);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("Nothing was deleted, because it would make a balance negative.");
+            return;
+        }
+        remember("delete");
+        txns = kept;
         saveTxns();
-        ui::success(deleting ? "Deleted." : "Updated.");
+        ui::success("Deleted " + std::to_string(doomed.size()) + " transaction(s).");
+    }
+
+    void clearAll()
+    {
+        ui::header("Clear ALL transactions");
+        if (txns.empty() && savings.empty())
+        {
+            ui::warning("There is nothing to clear.");
+            return;
+        }
+        ui::warning("This removes all " + std::to_string(txns.size()) + " transactions and " +
+                    std::to_string(savings.size()) + " savings transfers. Budgets, recurring payments and settings stay.");
+        if (!ui::confirmTyped("DELETE", "A backup is made first, and 'Undo last change' can restore everything."))
+        {
+            ui::warning("Cancelled. Nothing was deleted.");
+            return;
+        }
+        FileManager::createBackup(TXN_FILE);
+        FileManager::createBackup(SAVINGS_FILE);
+        remember("clear all");
+        txns.clear();
+        savings.clear();
+        saveTxns();
+        saveSavings();
+        ui::success("All transactions were cleared.");
+    }
+
+    void undo()
+    {
+        if (history.empty())
+        {
+            ui::warning("Nothing to undo.");
+            return;
+        }
+        const LedgerSnapshot snap = history.back();
+        const std::string problem = walletProblem(snap.transactions, snap.savings);
+        if (!problem.empty())
+        {
+            ui::error("Cannot undo: " + problem);
+            return;
+        }
+        txns = snap.transactions;
+        savings = snap.savings;
+        history.pop_back();
+        saveTxns();
+        saveSavings();
+        ui::success("Undid last " + snap.actionDescription + ".");
+    }
+
+    void showBalancesScreen()
+    {
+        ui::header("Balances by payment mode");
+        ui::hint("Balance = income - expenses, then adjusted by money moved to or from the savings wallet.");
+        ui::showBalances(Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes),
+                         Analytics::computeSavingsBalance(savings), config.currencySymbol);
+    }
+
+    void savingsMenu()
+    {
+        ui::header("Savings wallet");
+        ui::hint("The savings wallet is kept apart from your payment modes. Moving money into it is not an expense.");
+        ui::showSavingsSummary(Analytics::computeSavingsStats(savings), config.currencySymbol);
+        std::cout << "\n1. Move money INTO savings\n2. Take money OUT of savings\n3. History\n0. Back\n";
+        const int choice = ui::readInt("Choice: ", 0, 3, "Type the number of what you want to do.");
+        if (choice == 0)
+            return;
+        if (choice == 3)
+        {
+            ui::showSavingsHistory(savings, config.currencySymbol);
+            return;
+        }
+        const bool deposit = choice == 1;
+        ui::showBalances(Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes),
+                         Analytics::computeSavingsBalance(savings), config.currencySymbol);
+        SavingsEntry e;
+        e.direction = deposit ? SavingsDir::DEPOSIT : SavingsDir::WITHDRAW;
+        e.paymentMode = ui::pickFromList(deposit ? "Take the money from which payment mode?" : "Put the money back into which payment mode?",
+                                         config.paymentModes, "", false, false);
+        e.amount = ui::readAmount("Amount: ", deposit ? "The payment mode must have at least this much balance."
+                                                       : "The savings wallet must have at least this much balance.");
+        e.date = ui::readDate("Date", today(), "Type the date as YYYY-MM-DD, or press Enter for today.");
+        e.note = ui::readLine("Note: ", "Optional, for example: Eid fund. You may leave it empty.");
+        e.time = DateUtils::getCurrentTime();
+        e.id = nextSavingsId();
+
+        const auto check = Analytics::validateSavingsTransfer(txns, savings, e, CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : check.errorMessage;
+        if (problem.empty())
+        {
+            std::vector<SavingsEntry> trial = savings;
+            trial.push_back(e);
+            problem = walletProblem(txns, trial);
+        }
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("The transfer was NOT saved.");
+            return;
+        }
+        remember("savings transfer");
+        savings.push_back(e);
+        saveSavings();
+        ui::success("Saved " + e.id);
     }
 
     void search()
@@ -292,8 +629,10 @@ namespace
         FilterCriteria f;
         std::cout << "Leave a field empty to ignore it.\n";
         ui::hint("Press Enter to skip any question. Every answer you give must match at the same time.");
-        f.keyword = ui::readLine("Keyword: ", "A word to look for in the description, category or tags.");
+        f.keyword = ui::pickFromList("Keyword", config.keywords, "A word to look for in the description, category or tags.", true, true,
+                                     "Type a number to use a saved keyword, or type any word to search for.");
         f.category = ui::pickFromList("Category", config.categories, "Show only this category.", false, true);
+        f.paymentMode = ui::pickFromList("Payment mode", config.paymentModes, "Show only this payment mode.", false, true);
         if (ui::confirm("Filter by date range?", "Choose y to show only transactions between two dates."))
         {
             f.startDate = ui::readDate("From", thisMonth() + "-01", "First day to include (YYYY-MM-DD).");
@@ -353,8 +692,18 @@ namespace
                 continue;
             std::ostringstream dueDate;
             dueDate << month << '-' << std::setw(2) << std::setfill('0') << due;
-            txns.push_back({nextTxnId(), dueDate.str(), DateUtils::getCurrentTime(), TxnType::EXPENSE,
-                            r.category, r.paymentMode, "recurring", r.title, r.amount});
+            const Transaction t{nextTxnId(), dueDate.str(), DateUtils::getCurrentTime(), TxnType::EXPENSE,
+                                r.category, r.paymentMode, "recurring", r.title, r.amount};
+            const auto check = Analytics::validateTransactionBalance(txns, t, savings, "", CHECK_EACH_MODE);
+            std::vector<Transaction> trial = txns;
+            trial.push_back(t);
+            if (!check.allowed || !walletProblem(trial, savings).empty())
+            {
+                ui::warning("Recurring payment '" + r.title + "' skipped: not enough balance in " + r.paymentMode +
+                            ". It will be tried again next time you start the program.");
+                continue;
+            }
+            txns.push_back(t);
             r.lastProcessedMonth = month;
             added = true;
             ui::success("Recurring payment added: " + r.title);
@@ -402,11 +751,61 @@ namespace
         }
     }
 
+    // Add or remove entries of a list (categories, keywords, payment modes).
+    // usage() tells how many records use a name; names that are in use cannot be removed.
+    void manageList(const std::string &title, std::vector<std::string> &list,
+                    const std::function<int(const std::string &)> &usage,
+                    const std::function<std::string(const std::string &)> &validate)
+    {
+        while (true)
+        {
+            ui::header(title);
+            for (std::size_t i = 0; i < list.size(); ++i)
+                std::cout << "  " << i + 1 << ". " << list[i] << "\n";
+            const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2, "Add a new entry, or remove one you no longer need.");
+            if (choice == 0)
+                return;
+            if (choice == 1)
+            {
+                const std::string name = ui::readRequired("New name: ", "Type the new name (at most 25 characters). Names that already exist are ignored.");
+                const std::string err = name.size() > 25 ? "The name can be at most 25 characters." : validate(name);
+                if (!err.empty())
+                    ui::error(err);
+                else
+                {
+                    const std::size_t before = list.size();
+                    addUnique(list, name);
+                    if (list.size() == before)
+                        ui::warning("That name already exists.");
+                    else
+                        ui::success("Added.");
+                }
+            }
+            else if (!list.empty())
+            {
+                const int n = ui::readInt("Number to remove: ", 1, static_cast<int>(list.size()), "Type the number shown at the start of the line.");
+                const int used = usage(list[n - 1]);
+                if (used > 0)
+                    ui::error("'" + list[n - 1] + "' is used by " + std::to_string(used) + " record(s), so it cannot be removed.");
+                else
+                {
+                    list.erase(list.begin() + (n - 1));
+                    ui::success("Removed.");
+                }
+            }
+            saveConfig();
+        }
+    }
+
     void settings()
     {
         ui::header("Settings");
-        std::cout << "1. Set PIN\n2. Disable PIN\n3. Currency\n4. Default sort\n5. Back up transactions now\n0. Back\n";
-        const int choice = ui::readInt("Choice: ", 0, 5, "Type the number of the setting you want to change.");
+        std::cout << "1. Set PIN               5. Back up transactions now\n"
+                     "2. Disable PIN           6. Manage categories\n"
+                     "3. Currency              7. Manage keywords\n"
+                     "4. Default sort          8. Manage payment modes\n"
+                     "0. Back\n";
+        const int choice = ui::readInt("Choice: ", 0, 8, "Type the number of the setting you want to change.");
         if (choice == 1)
         {
             const std::string pin = ui::readPin("New PIN (4-8 digits): ", "Digits only. You will need this PIN every time the program starts.");
@@ -432,6 +831,41 @@ namespace
         {
             if (FileManager::createBackup(TXN_FILE))
                 ui::success("Backup done.");
+            return;
+        }
+        else if (choice == 6)
+        {
+            manageList("Categories", config.categories,
+                       [](const std::string &name) {
+                           int n = 0;
+                           for (const auto &t : txns) n += sameText(t.category, name);
+                           for (const auto &b : budgets) n += sameText(b.category, name);
+                           for (const auto &r : rules) n += sameText(r.category, name);
+                           return n;
+                       },
+                       [](const std::string &) { return std::string(); });
+            return;
+        }
+        else if (choice == 7)
+        {
+            manageList("Keywords", config.keywords, [](const std::string &) { return 0; },
+                       [](const std::string &) { return std::string(); });
+            return;
+        }
+        else if (choice == 8)
+        {
+            manageList("Payment modes", config.paymentModes,
+                       [](const std::string &name) {
+                           int n = 0;
+                           for (const auto &t : txns) n += sameText(t.paymentMode, name);
+                           for (const auto &s : savings) n += sameText(s.paymentMode, name);
+                           for (const auto &r : rules) n += sameText(r.paymentMode, name);
+                           return n;
+                       },
+                       [](const std::string &name) {
+                           return sameText(name, SAVINGS_WALLET) ? std::string("'Savings' is reserved for the savings wallet.")
+                                                                 : std::string();
+                       });
             return;
         }
         else
@@ -511,7 +945,7 @@ int main(int argc, char *argv[])
     while (true)
     {
         ui::showMenu();
-        const int choice = ui::readInt("Choice: ", 0, 12, "Type the number of what you want to do. 0 closes the program.");
+        const int choice = ui::readInt("Choice: ", 0, 15, "Type the number of what you want to do. 0 closes the program.");
         switch (choice)
         {
         case 0: return 0;
@@ -520,19 +954,9 @@ int main(int argc, char *argv[])
             ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
             break;
         case 3: search(); break;
-        case 4: editOrDelete(false); break;
-        case 5: editOrDelete(true); break;
-        case 6:
-            if (history.empty())
-                ui::warning("Nothing to undo.");
-            else
-            {
-                txns = history.back().transactions;
-                ui::success("Undid last " + history.back().actionDescription + ".");
-                history.pop_back();
-                saveTxns();
-            }
-            break;
+        case 4: editTransaction(); break;
+        case 5: deleteTransactions(); break;
+        case 6: undo(); break;
         case 7: report(ui::readMonth("Month", thisMonth(), "Which month to show, as YYYY-MM. Press Enter for the current month.")); break;
         case 8: budgetMenu(); break;
         case 9: recurringMenu(); break;
@@ -547,6 +971,9 @@ int main(int argc, char *argv[])
             ui::showOutliers(Analytics::detectOutliers(txns), config.currencySymbol);
             break;
         case 12: settings(); break;
+        case 13: showBalancesScreen(); break;
+        case 14: savingsMenu(); break;
+        case 15: clearAll(); break;
         }
         ui::pause();
     }

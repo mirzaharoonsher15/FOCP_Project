@@ -37,8 +37,20 @@ namespace ConsoleUI
     // Shows a numbered list and lets the user pick one item by number.
     // allowNew: a typed name (not a number) is returned as a new item.
     // allowSkip: pressing Enter returns "" instead of asking again.
+    // newItemHint replaces the sentence that explains what typing a new word does.
     std::string pickFromList(const std::string &title, const std::vector<std::string> &items,
-                             const std::string &hintText, bool allowNew, bool allowSkip);
+                             const std::string &hintText, bool allowNew, bool allowSkip,
+                             const std::string &newItemHint = "");
+
+    // Pick several items: numbers separated by commas and/or new words (used for keywords).
+    std::vector<std::string> pickMultiple(const std::string &title, const std::vector<std::string> &items,
+                                          const std::string &hintText);
+
+    // Reads IDs such as "T0001, T0004-T0007". Returns normalised IDs (empty = cancelled).
+    std::vector<std::string> readIdList(const std::string &prompt, const std::string &hintText);
+
+    // The user must type the given word (for dangerous actions).
+    bool confirmTyped(const std::string &word, const std::string &prompt);
 
     // Tables and charts
     void showMenu();
@@ -48,4 +60,8 @@ namespace ConsoleUI
     void showBudgets(const std::vector<BudgetDiagnostics> &list, const std::string &currency);
     void showMoM(const std::string &label, const MoMComparison &m, const std::string &currency);
     void showOutliers(const std::vector<OutlierFlag> &list, const std::string &currency);
+    void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
+                      const std::string &currency);
+    void showSavingsSummary(const Analytics::SavingsStats &s, const std::string &currency);
+    void showSavingsHistory(const std::vector<SavingsEntry> &list, const std::string &currency);
 }
