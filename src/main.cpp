@@ -290,7 +290,7 @@ namespace
     }
 
     // Payment mode list. The user picks a number or types a new mode, which is saved in config.csv.
-    std::string chooseMode(const std::string &title = "Payment mode")
+    std::string chooseMode(const std::string &title = "Payment Mode")
     {
         while (true)
         {
@@ -304,7 +304,7 @@ namespace
             }
             if (sameText(p, SAVINGS_WALLET))
             {
-                ui::error("'Savings' is the separate savings wallet. Use menu 14 to move money there.");
+                ui::error("'Savings' is the separate savings wallet. Use Savings Wallet in the main menu to move money there.");
                 continue;
             }
             p[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(p[0])));
@@ -322,7 +322,7 @@ namespace
     // Keyword list. The user picks numbers and/or types new words, which are saved in config.csv.
     std::string chooseTags()
     {
-        const auto picked = ui::pickMultiple("Keywords (tags)", config.keywords,
+        const auto picked = ui::pickMultiple("Keywords (Tags)", config.keywords,
                                              "Keywords help you find this transaction later. You may leave it empty.");
         std::string joined;
         bool added = false;
@@ -346,7 +346,8 @@ namespace
     // Asks for every field; used by both add and edit.
     void fillTransaction(Transaction &t)
     {
-        t.type = ui::readInt("Type (1 = Expense, 2 = Income): ", 1, 2,
+        ui::showOptions({"Expense", "Income"});
+        t.type = ui::readInt("Type: ", 1, 2,
                              "Expense is money you spend. Income is money you receive, such as salary or pocket money.") == 2 ? TxnType::INCOME : TxnType::EXPENSE;
         t.amount = ui::readAmount("Amount: ", "Type only the number, without the currency name. Example: 1500 or 99.50");
         t.category = chooseCategory();
@@ -358,7 +359,7 @@ namespace
 
     void addTransaction()
     {
-        ui::header("Add transaction");
+        ui::header("Add Transaction");
         Transaction t;
         t.date = today();
         t.time = DateUtils::getCurrentTime();
@@ -393,7 +394,7 @@ namespace
 
     void editTransaction()
     {
-        ui::header("Edit transaction");
+        ui::header("Edit Transaction");
         ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
         std::string id = ui::readLine("Transaction ID (Enter to cancel): ",
                                       "Copy the ID from the first column of the table, for example T0003. You will be asked every field again.");
@@ -432,12 +433,11 @@ namespace
     // Delete one, several or a whole group of transactions (the user chooses how to select them).
     void deleteTransactions()
     {
-        ui::header("Delete transactions");
+        ui::header("Delete Transactions");
         ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
         if (txns.empty())
             return;
-        std::cout << "1. Delete selected IDs\n2. Delete everything in one category\n"
-                     "3. Delete a date range\n4. Delete everything for one payment mode\n0. Back\n";
+        ui::showOptions({"Delete Selected IDs", "Delete By Category", "Delete By Date Range", "Delete By Payment Mode"}, "Back");
         const int choice = ui::readInt("Choice: ", 0, 4, "Choose how to select the transactions. You can check the list before anything is deleted.");
         std::vector<bool> mark(txns.size(), false);
 
@@ -455,7 +455,7 @@ namespace
         }
         else if (choice == 2)
         {
-            const std::string c = ui::pickFromList("Which category?", config.categories, "", false, true);
+            const std::string c = ui::pickFromList("Select Category", config.categories, "", false, true);
             if (c.empty())
                 return;
             for (std::size_t i = 0; i < txns.size(); ++i)
@@ -470,7 +470,7 @@ namespace
         }
         else if (choice == 4)
         {
-            const std::string p = ui::pickFromList("Which payment mode?", config.paymentModes, "", false, true);
+            const std::string p = ui::pickFromList("Select Payment Mode", config.paymentModes, "", false, true);
             if (p.empty())
                 return;
             for (std::size_t i = 0; i < txns.size(); ++i)
@@ -522,7 +522,7 @@ namespace
 
     void clearAll()
     {
-        ui::header("Clear ALL transactions");
+        ui::header("Clear All Transactions");
         if (txns.empty() && savings.empty())
         {
             ui::warning("There is nothing to clear.");
@@ -569,7 +569,7 @@ namespace
 
     void showBalancesScreen()
     {
-        ui::header("Balances by payment mode");
+        ui::header("Balances By Payment Mode");
         ui::hint("Balance = income - expenses, then adjusted by money moved to or from the savings wallet.");
         ui::showBalances(Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes),
                          Analytics::computeSavingsBalance(savings), config.currencySymbol);
@@ -577,10 +577,11 @@ namespace
 
     void savingsMenu()
     {
-        ui::header("Savings wallet");
+        ui::header("Savings Wallet");
         ui::hint("The savings wallet is kept apart from your payment modes. Moving money into it is not an expense.");
         ui::showSavingsSummary(Analytics::computeSavingsStats(savings), config.currencySymbol);
-        std::cout << "\n1. Move money INTO savings\n2. Take money OUT of savings\n3. History\n0. Back\n";
+        std::cout << "\n";
+        ui::showOptions({"Move Money Into Savings", "Take Money Out Of Savings", "History"}, "Back");
         const int choice = ui::readInt("Choice: ", 0, 3, "Type the number of what you want to do.");
         if (choice == 0)
             return;
@@ -594,7 +595,7 @@ namespace
                          Analytics::computeSavingsBalance(savings), config.currencySymbol);
         SavingsEntry e;
         e.direction = deposit ? SavingsDir::DEPOSIT : SavingsDir::WITHDRAW;
-        e.paymentMode = ui::pickFromList(deposit ? "Take the money from which payment mode?" : "Put the money back into which payment mode?",
+        e.paymentMode = ui::pickFromList(deposit ? "Take Money From Payment Mode" : "Return Money To Payment Mode",
                                          config.paymentModes, "", false, false);
         e.amount = ui::readAmount("Amount: ", deposit ? "The payment mode must have at least this much balance."
                                                        : "The savings wallet must have at least this much balance.");
@@ -625,14 +626,14 @@ namespace
 
     void search()
     {
-        ui::header("Search / filter");
+        ui::header("Search / Filter");
         FilterCriteria f;
         std::cout << "Leave a field empty to ignore it.\n";
         ui::hint("Press Enter to skip any question. Every answer you give must match at the same time.");
         f.keyword = ui::pickFromList("Keyword", config.keywords, "A word to look for in the description, category or tags.", true, true,
                                      "Type a number to use a saved keyword, or type any word to search for.");
         f.category = ui::pickFromList("Category", config.categories, "Show only this category.", false, true);
-        f.paymentMode = ui::pickFromList("Payment mode", config.paymentModes, "Show only this payment mode.", false, true);
+        f.paymentMode = ui::pickFromList("Payment Mode", config.paymentModes, "Show only this payment mode.", false, true);
         if (ui::confirm("Filter by date range?", "Choose y to show only transactions between two dates."))
         {
             f.startDate = ui::readDate("From", thisMonth() + "-01", "First day to include (YYYY-MM-DD).");
@@ -646,14 +647,14 @@ namespace
     {
         const auto list = Analytics::filterByMonth(txns, month);
         const std::string &cur = config.currencySymbol;
-        ui::header("Summary for " + month);
+        ui::header("Summary For " + month);
         ui::showSummary(Analytics::computeSummaryStats(list), cur);
 
-        ui::header("Spending by category");
+        ui::header("Spending By Category");
         for (const auto &c : Analytics::computeCategoryBreakdown(list))
             ui::showBar(c.category, c.percentage, 100, ui::money(c.totalAmount, cur));
 
-        ui::header("Spending by payment mode");
+        ui::header("Spending By Payment Mode");
         for (const auto &p : Analytics::computePaymentModeBreakdown(list))
             ui::showBar(p.paymentMode, p.percentage, 100, ui::money(p.totalAmount, cur));
     }
@@ -664,7 +665,7 @@ namespace
         ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth()), config.currencySymbol);
         if (!ui::confirm("Set or change a budget?", "A budget is the most you plan to spend on one category in a month."))
             return;
-        const std::string category = chooseCategory("Budget category");
+        const std::string category = chooseCategory("Budget Category");
         const double limit = ui::readAmount("Monthly limit: ", "The most you want to spend on this category in one month.");
         const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100,
                                          "You get a warning when spending reaches this part of the limit. 80 is a good start.") / 100.0;
@@ -718,11 +719,12 @@ namespace
 
     void recurringMenu()
     {
-        ui::header("Recurring payments");
+        ui::header("Recurring Payments");
         for (std::size_t i = 0; i < rules.size(); ++i)
             std::cout << i + 1 << ". " << rules[i].title << "  " << ui::money(rules[i].amount, config.currencySymbol)
                       << "  on day " << rules[i].billingDay << "\n";
-        const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2,
+        ui::showOptions({"Add", "Remove"}, "Back");
+            const int choice = ui::readInt("Choice: ", 0, 2,
                                          "A recurring payment is added automatically once a month, for example rent or internet.");
         if (choice == 1)
         {
@@ -762,7 +764,8 @@ namespace
             ui::header(title);
             for (std::size_t i = 0; i < list.size(); ++i)
                 std::cout << "  " << i + 1 << ". " << list[i] << "\n";
-            const int choice = ui::readInt("1 = Add, 2 = Remove, 0 = Back: ", 0, 2, "Add a new entry, or remove one you no longer need.");
+            ui::showOptions({"Add", "Remove"}, "Back");
+            const int choice = ui::readInt("Choice: ", 0, 2, "Add a new entry, or remove one you no longer need.");
             if (choice == 0)
                 return;
             if (choice == 1)
@@ -800,11 +803,8 @@ namespace
     void settings()
     {
         ui::header("Settings");
-        std::cout << "1. Set PIN               5. Back up transactions now\n"
-                     "2. Disable PIN           6. Manage categories\n"
-                     "3. Currency              7. Manage keywords\n"
-                     "4. Default sort          8. Manage payment modes\n"
-                     "0. Back\n";
+        ui::showOptions({"Set PIN", "Disable PIN", "Currency", "Default Sort", "Back Up Transactions Now",
+                         "Manage Categories", "Manage Keywords", "Manage Payment Modes"}, "Back");
         const int choice = ui::readInt("Choice: ", 0, 8, "Type the number of the setting you want to change.");
         if (choice == 1)
         {
@@ -824,7 +824,7 @@ namespace
             config.currencySymbol = ui::readRequired("Currency symbol: ", "Shown before every amount, for example PKR or Rs.");
         else if (choice == 4)
         {
-            std::cout << "1. Newest  2. Oldest  3. Highest amount  4. Lowest amount  5. Category  6. Payment mode\n";
+            ui::showOptions({"Newest First", "Oldest First", "Highest Amount", "Lowest Amount", "Category", "Payment Mode"});
             config.defaultSort = static_cast<SortField>(ui::readInt("Sort: ", 1, 6, "Decides the order of transaction lists. Type the number of your choice.") - 1);
         }
         else if (choice == 5)
@@ -854,7 +854,7 @@ namespace
         }
         else if (choice == 8)
         {
-            manageList("Payment modes", config.paymentModes,
+            manageList("Payment Modes", config.paymentModes,
                        [](const std::string &name) {
                            int n = 0;
                            for (const auto &t : txns) n += sameText(t.paymentMode, name);
@@ -885,6 +885,14 @@ namespace
             ui::error("Wrong PIN. Attempts left: " + std::to_string(left - 1));
         }
         return false;
+    }
+
+    // One-line summary shown under the main menu title.
+    std::string statusLine()
+    {
+        return "Today " + today() + "   |   " + std::to_string(txns.size()) + " Records   |   Balance " +
+               fmt(Analytics::computeAvailableBalance(txns, savings)) + "   |   Savings " +
+               fmt(Analytics::computeSavingsBalance(savings));
     }
 
     void printHelp()
@@ -944,37 +952,38 @@ int main(int argc, char *argv[])
 
     while (true)
     {
-        ui::showMenu();
+        ui::showMenu(statusLine());
         const int choice = ui::readInt("Choice: ", 0, 15, "Type the number of what you want to do. 0 closes the program.");
         switch (choice)
         {
         case 0: return 0;
         case 1: addTransaction(); break;
-        case 2:
-            ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
-            break;
+        case 2: ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol); break;
         case 3: search(); break;
         case 4: editTransaction(); break;
         case 5: deleteTransactions(); break;
         case 6: undo(); break;
         case 7: report(ui::readMonth("Month", thisMonth(), "Which month to show, as YYYY-MM. Press Enter for the current month.")); break;
-        case 8: budgetMenu(); break;
-        case 9: recurringMenu(); break;
-        case 10:
-            ui::header("Month-over-month (same number of days)");
-            ui::showMoM("All expenses", Analytics::computeMoMComparison(txns, thisMonth()), config.currencySymbol);
+        case 8:
+            ui::header("Month-Over-Month Comparison");
+            ui::hint("Spending so far this month, compared with the same number of days last month.");
+            ui::showMoM("All Expenses", Analytics::computeMoMComparison(txns, thisMonth()), config.currencySymbol);
             for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth()))
                 ui::showMoM(c.category, c.comparison, config.currencySymbol);
             break;
-        case 11:
-            ui::header("Unusual expenses");
+        case 9:
+            ui::header("Unusual Expenses");
+            ui::hint("These expenses are much larger than your usual spending in the same category.");
             ui::showOutliers(Analytics::detectOutliers(txns), config.currencySymbol);
             break;
-        case 12: settings(); break;
-        case 13: showBalancesScreen(); break;
-        case 14: savingsMenu(); break;
+        case 10: showBalancesScreen(); break;
+        case 11: savingsMenu(); break;
+        case 12: budgetMenu(); break;
+        case 13: recurringMenu(); break;
+        case 14: settings(); break;
         case 15: clearAll(); break;
         }
         ui::pause();
+        ui::clearScreen();
     }
 }

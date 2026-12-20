@@ -31,6 +31,19 @@ namespace
     bool colorOn = true;
 
     // Cuts or pads text so table columns stay aligned (ASCII widths).
+    // 1234567.5 -> "1,234,567.50"
+    std::string grouped(double v)
+    {
+        std::ostringstream os;
+        os << std::fixed << std::setprecision(2) << std::fabs(v);
+        const std::string s = os.str();
+        const std::size_t dot = s.find('.');
+        std::string whole = s.substr(0, dot);
+        for (int i = static_cast<int>(whole.size()) - 3; i > 0; i -= 3)
+            whole.insert(static_cast<std::size_t>(i), ",");
+        return (v < -0.005 ? "-" : "") + whole + s.substr(dot);
+    }
+
     bool isDigits(const std::string &s)
     {
         return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; });
@@ -80,9 +93,22 @@ namespace
     // Right-aligned money column used by the balance table.
     std::string col(double v)
     {
-        std::ostringstream os;
-        os << std::fixed << std::setprecision(2) << std::setw(12) << v;
-        return os.str();
+        std::string s = grouped(v);
+        if (s.size() < 14)
+            s = std::string(14 - s.size(), ' ') + s;
+        return s;
+    }
+
+    std::string rjust(const std::string &s, std::size_t width)
+    {
+        return std::string(s.size() < width ? width - s.size() : 0, ' ') + s;
+    }
+
+    // Left-aligned table cell: fixed width, always ends with at least one space.
+    std::string cell(const std::string &s, std::size_t width)
+    {
+        std::string t = s.size() > width - 1 ? s.substr(0, width - 3) + ".." : s;
+        return t + std::string(width - t.size(), ' ');
     }
 
     std::string fit(const std::string &s, std::size_t width)
@@ -120,25 +146,31 @@ namespace ConsoleUI
         else if (color == Color::YELLOW) code = "33";
         else if (color == Color::CYAN) code = "36";
         else if (color == Color::GRAY) code = "90";
+        else if (color == Color::TITLE) code = "1;36";
         return "\033[" + std::string(code) + "m" + text + "\033[0m";
     }
 
     std::string money(double amount, const std::string &currency)
     {
-        std::ostringstream os;
-        os << currency << ' ' << std::fixed << std::setprecision(2) << amount;
-        return os.str();
+        return currency + ' ' + grouped(amount);
     }
 
     void header(const std::string &title)
     {
-        std::cout << "\n" << paint("=== " + title + " ===", Color::CYAN) << "\n";
+        std::cout << "\n" << paint("  " + title, Color::TITLE) << "\n"
+                  << paint(std::string(72, '-'), Color::GRAY) << "\n";
     }
     void error(const std::string &msg) { std::cout << paint("[Error] " + msg, Color::RED) << "\n"; }
     void success(const std::string &msg) { std::cout << paint("[OK] " + msg, Color::GREEN) << "\n"; }
     void warning(const std::string &msg) { std::cout << paint("[!] " + msg, Color::YELLOW) << "\n"; }
     void hint(const std::string &msg) { std::cout << paint("  Tip: " + msg, Color::GRAY) << "\n"; }
-    void pause() { readLine("\nPress Enter to continue..."); }
+    void pause() { readLine("\nPress Enter to return to the menu..."); }
+
+    void clearScreen()
+    {
+        if (colorOn)
+            std::cout << "\033[2J\033[3J\033[H" << std::flush;
+    }
 
     std::string readLine(const std::string &prompt, const std::string &hintText)
     {
@@ -344,30 +376,30 @@ namespace ConsoleUI
     void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
                       const std::string &currency)
     {
-        const std::string line(88, '-');
-        std::cout << "Amounts in " << currency << "\n" << line << "\n"
-                  << fit("Payment mode", 16) << std::setw(12) << "Income" << std::setw(12) << "Expense"
-                  << std::setw(12) << "To savings" << std::setw(12) << "From savings" << std::setw(12) << "Balance"
-                  << "\n" << line << "\n";
+        const std::string line(90, '-');
+        std::cout << paint("Amounts in " + currency, Color::GRAY) << "\n" << paint(line, Color::GRAY) << "\n"
+                  << paint(fit("Payment Mode", 20) + rjust("Income", 14) + rjust("Expense", 14) + rjust("To Savings", 14) +
+                               rjust("From Savings", 14) + rjust("Balance", 14), Color::BOLD)
+                  << "\n" << paint(line, Color::GRAY) << "\n";
         double total = 0;
         for (const auto &m : modes)
         {
             total += m.balance;
-            std::cout << fit(m.paymentMode, 16) << col(m.totalIncome) << col(m.totalExpense)
+            std::cout << fit(m.paymentMode, 20) << col(m.totalIncome) << col(m.totalExpense)
                       << col(m.savingsDeposited) << col(m.savingsWithdrawn)
                       << paint(col(m.balance), m.balance < -0.005 ? Color::RED : Color::GREEN) << "\n";
         }
-        std::cout << line << "\n"
-                  << fit("All payment modes", 16) << std::string(48, ' ') << col(total) << "\n"
-                  << fit("Savings wallet", 16) << std::string(48, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
-                  << fit("Total money", 16) << std::string(48, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
+        std::cout << paint(line, Color::GRAY) << "\n"
+                  << fit("All Payment Modes", 20) << std::string(56, ' ') << col(total) << "\n"
+                  << fit("Savings Wallet", 20) << std::string(56, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
+                  << fit("Total Money", 20) << std::string(56, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
     }
 
     void showSavingsSummary(const Analytics::SavingsStats &s, const std::string &currency)
     {
-        std::cout << "Savings balance: " << paint(money(s.savingsBalance, currency), Color::CYAN) << "\n"
-                  << "Moved in:        " << money(s.totalDeposited, currency) << " (" << s.depositCount << " transfers)\n"
-                  << "Taken out:       " << money(s.totalWithdrawn, currency) << " (" << s.withdrawalCount << " transfers)\n";
+        std::cout << fit("Savings Balance:", 18) << paint(money(s.savingsBalance, currency), Color::CYAN) << "\n"
+                  << fit("Moved In:", 18) << money(s.totalDeposited, currency) << " (" << s.depositCount << (s.depositCount == 1 ? " Transfer)" : " Transfers)") << "\n"
+                  << fit("Taken Out:", 18) << money(s.totalWithdrawn, currency) << " (" << s.withdrawalCount << (s.withdrawalCount == 1 ? " Transfer)" : " Transfers)") << "\n";
     }
 
     void showSavingsHistory(const std::vector<SavingsEntry> &list, const std::string &currency)
@@ -377,13 +409,15 @@ namespace ConsoleUI
             warning("No savings transfers yet.");
             return;
         }
+        std::cout << paint(cell("ID", 7) + cell("Date", 11) + cell("Direction", 16) + cell("Payment Mode", 16) + "Amount", Color::BOLD)
+                  << "\n";
         for (const SavingsEntry &s : list)
         {
             const bool in = s.direction == SavingsDir::DEPOSIT;
-            std::cout << fit(s.id, 7) << fit(s.date, 11) << fit(in ? "Into savings" : "Out of savings", 16)
-                      << fit(s.paymentMode, 16) << paint(money(s.amount, currency), in ? Color::GREEN : Color::YELLOW);
+            std::cout << cell(s.id, 7) << cell(s.date, 11) << cell(in ? "Into Savings" : "Out Of Savings", 16)
+                      << cell(s.paymentMode, 16) << paint(money(s.amount, currency), in ? Color::GREEN : Color::YELLOW);
             if (!s.note.empty())
-                std::cout << "  " << s.note;
+                std::cout << "   " << s.note;
             std::cout << "\n";
         }
     }
@@ -432,18 +466,69 @@ namespace ConsoleUI
         return pin;
     }
 
-    void showMenu()
+    void showMenu(const std::string &statusLine)
     {
-        header("EXPENSE TRACKER");
-        std::cout << "  1. Add transaction           9. Recurring payments\n"
-                     "  2. View transactions        10. Month-over-month\n"
-                     "  3. Search / filter          11. Unusual expenses\n"
-                     "  4. Edit transaction         12. Settings\n"
-                     "  5. Delete transactions      13. Balances by payment mode\n"
-                     "  6. Undo last change         14. Savings wallet\n"
-                     "  7. Summary & charts         15. Clear ALL transactions\n"
-                     "  8. Budgets\n"
-                     "  0. Exit\n";
+        const int width = 78;
+        auto centered = [&](const std::string &text) {
+            const int pad = static_cast<int>(text.size()) < width ? (width - static_cast<int>(text.size())) / 2 : 0;
+            return std::string(static_cast<std::size_t>(pad), ' ') + text;
+        };
+        auto option = [](int n, const std::string &text) {
+            std::ostringstream os;
+            os << "  " << std::setw(2) << n << ". " << text;
+            return os.str();
+        };
+
+        std::cout << "\n" << paint(std::string(width, '='), Color::CYAN) << "\n"
+                  << paint(centered("EXPENSE TRACKER"), Color::TITLE) << "\n";
+        if (!statusLine.empty())
+            std::cout << paint(centered(statusLine), Color::GRAY) << "\n";
+        std::cout << paint(std::string(width, '='), Color::CYAN) << "\n";
+
+        // Each entry: text, isSectionTitle. Left and right column are printed side by side.
+        using Rows = std::vector<std::pair<std::string, bool>>;
+        const Rows left = {{"  Transactions", true},
+                           {option(1, "Add Transaction"), false},
+                           {option(2, "View Transactions"), false},
+                           {option(3, "Search / Filter"), false},
+                           {option(4, "Edit Transaction"), false},
+                           {option(5, "Delete Transactions"), false},
+                           {option(6, "Undo Last Change"), false},
+                           {"", false},
+                           {"  Reports", true},
+                           {option(7, "Summary & Charts"), false},
+                           {option(8, "Month-Over-Month"), false},
+                           {option(9, "Unusual Expenses"), false}};
+        const Rows right = {{"  Money", true},
+                            {option(10, "Balances By Payment Mode"), false},
+                            {option(11, "Savings Wallet"), false},
+                            {option(12, "Budgets"), false},
+                            {option(13, "Recurring Payments"), false},
+                            {"", false},
+                            {"  System", true},
+                            {option(14, "Settings"), false},
+                            {option(15, "Clear All Transactions"), false},
+                            {option(0, "Exit"), false}};
+        const std::size_t rows = std::max(left.size(), right.size());
+        for (std::size_t i = 0; i < rows; ++i)
+        {
+            const std::string l = i < left.size() ? left[i].first : "";
+            const bool lt = i < left.size() && left[i].second;
+            std::string padded = l + std::string(l.size() < 38 ? 38 - l.size() : 0, ' ');
+            std::cout << (lt ? paint(padded, Color::TITLE) : padded);
+            if (i < right.size())
+                std::cout << (right[i].second ? paint(right[i].first, Color::TITLE) : right[i].first);
+            std::cout << "\n";
+        }
+        std::cout << paint(std::string(width, '-'), Color::GRAY) << "\n";
+    }
+
+    void showOptions(const std::vector<std::string> &items, const std::string &zeroLabel)
+    {
+        for (std::size_t i = 0; i < items.size(); ++i)
+            std::cout << "  " << i + 1 << ". " << items[i] << "\n";
+        if (!zeroLabel.empty())
+            std::cout << "  0. " << zeroLabel << "\n";
     }
 
     void showTransactions(const std::vector<Transaction> &txns, const std::string &currency)
@@ -453,32 +538,37 @@ namespace ConsoleUI
             warning("No transactions to show.");
             return;
         }
-        const std::string line(92, '-');
-        std::cout << line << "\n"
-                  << fit("ID", 7) << fit("Date", 11) << fit("Type", 8) << fit("Category", 14)
-                  << fit("Mode", 12) << fit("Description", 24) << "Amount (" << currency << ")\n"
-                  << line << "\n";
+        const std::string line(96, '-');
+        std::cout << paint(line, Color::GRAY) << "\n"
+                  << paint(cell("ID", 7) + cell("Date", 11) + cell("Type", 9) + cell("Category", 15) +
+                               cell("Payment Mode", 14) + cell("Description", 24) +
+                               rjust("Amount (" + currency + ")", 15),
+                           Color::BOLD)
+                  << "\n" << paint(line, Color::GRAY) << "\n";
+        double income = 0, expense = 0;
         for (const Transaction &t : txns)
         {
-            std::ostringstream amount;
-            amount << std::fixed << std::setprecision(2) << std::setw(14) << t.amount;
-            std::cout << fit(t.txnId, 6) << ' ' << fit(t.date, 10) << ' '
-                      << fit(txnTypeToString(t.type), 7) << ' ' << fit(t.category, 13) << ' '
-                      << fit(t.paymentMode, 11) << ' ' << fit(t.description, 23) << ' '
-                      << paint(amount.str(), t.type == TxnType::INCOME ? Color::GREEN : Color::RED)
-                      << "\n";
+            const bool isIncome = t.type == TxnType::INCOME;
+            (isIncome ? income : expense) += t.amount;
+            std::string amount = grouped(t.amount);
+            amount = std::string(amount.size() < 15 ? 15 - amount.size() : 0, ' ') + amount;
+            std::cout << cell(t.txnId, 7) << cell(t.date, 11) << cell(isIncome ? "Income" : "Expense", 9)
+                      << cell(t.category, 15) << cell(t.paymentMode, 14) << cell(t.description, 24)
+                      << paint(amount, isIncome ? Color::GREEN : Color::RED) << "\n";
         }
-        std::cout << line << "\n" << txns.size() << " record(s)\n";
+        std::cout << paint(line, Color::GRAY) << "\n"
+                  << txns.size() << " Record(s)   |   Income: " << paint(money(income, currency), Color::GREEN)
+                  << "   |   Expense: " << paint(money(expense, currency), Color::RED) << "\n";
     }
 
     void showSummary(const Analytics::SummaryStats &s, const std::string &currency)
     {
-        std::cout << "Income:          " << paint(money(s.totalIncome, currency), Color::GREEN) << "\n"
-                  << "Expense:         " << paint(money(s.totalExpense, currency), Color::RED) << "\n"
-                  << "Net balance:     " << money(s.netBalance, currency) << "\n"
-                  << "Savings rate:    " << std::fixed << std::setprecision(1) << s.savingsRatePct << "%\n"
-                  << "Average expense: " << money(s.averageExpense, currency) << "\n"
-                  << "Largest expense: " << money(s.largestExpense, currency) << "\n";
+        std::cout << fit("Income:", 18) << paint(money(s.totalIncome, currency), Color::GREEN) << "\n"
+                  << fit("Expense:", 18) << paint(money(s.totalExpense, currency), Color::RED) << "\n"
+                  << fit("Net Balance:", 18) << paint(money(s.netBalance, currency), s.netBalance < 0 ? Color::RED : Color::BOLD) << "\n"
+                  << fit("Savings Rate:", 18) << std::fixed << std::setprecision(1) << s.savingsRatePct << "%\n"
+                  << fit("Average Expense:", 18) << money(s.averageExpense, currency) << "\n"
+                  << fit("Largest Expense:", 18) << money(s.largestExpense, currency) << "\n";
     }
 
     void showBar(const std::string &label, double value, double max, const std::string &suffix)
@@ -499,16 +589,16 @@ namespace ConsoleUI
             const bool warn = b.status == BudgetStatus::WARNING;
             std::ostringstream pct;
             pct << std::fixed << std::setprecision(0) << b.utilizationPct << "% "
-                << (over ? "EXCEEDED" : warn ? "WARNING" : "HEALTHY");
+                << (over ? "Exceeded" : warn ? "Warning" : "Healthy");
             std::cout << "\n";
-            showBar(b.category, b.spent, b.limit,
+            showBar(b.category, std::min(b.spent, b.limit), b.limit,
                     paint(pct.str(), over ? Color::RED : warn ? Color::YELLOW : Color::GREEN));
-            std::cout << "  Spent " << money(b.spent, currency) << " of " << money(b.limit, currency)
-                      << "\n  Daily burn " << money(b.dailyBurnRate, currency)
-                      << ", projected " << money(b.projectedMonthSpend, currency)
-                      << "\n  Safe to spend per day " << money(b.safeToSpendPerDay, currency) << "\n";
+            std::cout << "  Spent: " << money(b.spent, currency) << " of " << money(b.limit, currency)
+                      << "\n  Daily Burn Rate: " << money(b.dailyBurnRate, currency)
+                      << "   Projected Month Spend: " << money(b.projectedMonthSpend, currency)
+                      << "\n  Safe To Spend Per Day: " << money(b.safeToSpendPerDay, currency) << "\n";
             if (b.daysUntilExhaustion >= 0)
-                std::cout << "  Days until budget runs out: " << b.daysUntilExhaustion << "\n";
+                std::cout << "  Days Until Budget Runs Out: " << b.daysUntilExhaustion << "\n";
         }
     }
 
@@ -533,6 +623,6 @@ namespace ConsoleUI
         for (const OutlierFlag &o : list)
             std::cout << o.txn.txnId << "  " << o.txn.date << "  " << fit(o.txn.category, 14)
                       << paint(money(o.txn.amount, currency), Color::RED)
-                      << "  (category average " << money(o.categoryMean, currency) << ")\n";
+                      << "  (Category Average: " << money(o.categoryMean, currency) << ")\n";
     }
 }

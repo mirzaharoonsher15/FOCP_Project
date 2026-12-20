@@ -10,7 +10,7 @@
 // Everything that draws on the screen or reads the keyboard.
 namespace ConsoleUI
 {
-    enum class Color { RED, GREEN, YELLOW, CYAN, GRAY, BOLD };
+    enum class Color { RED, GREEN, YELLOW, CYAN, GRAY, BOLD, TITLE };
 
     void init(bool useColor); // enables ANSI colors on Windows
     std::string paint(const std::string &text, Color color);
@@ -22,6 +22,7 @@ namespace ConsoleUI
     void warning(const std::string &msg);
     void hint(const std::string &msg); // grey explanation line, shown above a question
     void pause();
+    void clearScreen(); // only clears when colors/ANSI are on, so redirected output stays clean
 
     // Input (each one repeats until the value is valid).
     // hintText is an optional explanation printed once above the question.
@@ -53,7 +54,10 @@ namespace ConsoleUI
     bool confirmTyped(const std::string &word, const std::string &prompt);
 
     // Tables and charts
-    void showMenu();
+    // Main menu. statusLine is a short summary shown under the title (may be empty).
+    void showMenu(const std::string &statusLine);
+    // Prints a numbered list of choices. zeroLabel adds "0. <label>" at the end (for example "Back").
+    void showOptions(const std::vector<std::string> &items, const std::string &zeroLabel = "");
     void showTransactions(const std::vector<Transaction> &txns, const std::string &currency);
     void showSummary(const Analytics::SummaryStats &s, const std::string &currency);
     void showBar(const std::string &label, double value, double max, const std::string &suffix);
