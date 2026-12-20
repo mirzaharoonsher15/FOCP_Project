@@ -52,6 +52,37 @@ namespace Analytics
         MoMComparison comparison;
     };
 
+    // Per-payment-mode balance breakdown (Task 4).
+    struct PaymentModeBalance
+    {
+        std::string paymentMode;
+        double totalIncome = 0.0;
+        double totalExpense = 0.0;
+        double savingsDeposited = 0.0;
+        double savingsWithdrawn = 0.0;
+        double balance = 0.0;
+    };
+
+    // Summary of transfers into/out of the separate Savings wallet (Task 7).
+    struct SavingsStats
+    {
+        double totalDeposited = 0.0;
+        double totalWithdrawn = 0.0;
+        double savingsBalance = 0.0;
+        int depositCount = 0;
+        int withdrawalCount = 0;
+    };
+
+    // Result of checking whether a transaction or savings transfer exceeds balance (Task 11).
+    struct BalanceCheckResult
+    {
+        bool allowed = true;
+        double availableBalance = 0.0;
+        double requiredAmount = 0.0;
+        double shortfall = 0.0;
+        std::string errorMessage;
+    };
+
     // -------------------------------------------------------------------------
     // Filtering & Search
     // -------------------------------------------------------------------------
@@ -160,4 +191,78 @@ namespace Analytics
     std::vector<OutlierFlag> detectOutliers(const std::vector<Transaction> &txns,
                                             double stdDevMultiplier = 2.0,
                                             int minSamples = 3);
+
+    // -------------------------------------------------------------------------
+    // Savings Wallet & Available Balance (Task 7)
+    // -------------------------------------------------------------------------
+
+    // Computes total deposits, withdrawals, counts, and current balance in the Savings wallet.
+    SavingsStats computeSavingsStats(const std::vector<SavingsEntry> &savings);
+
+    // Returns current balance stored in the separate Savings wallet (deposits - withdrawals).
+    double computeSavingsBalance(const std::vector<SavingsEntry> &savings);
+
+    // Returns net transaction balance (totalIncome - totalExpense).
+    double computeNetBalance(const std::vector<Transaction> &txns);
+
+    // Returns spendable/available balance across payment modes after accounting for
+    // funds moved into/out of the separate Savings wallet.
+    double computeAvailableBalance(const std::vector<Transaction> &txns,
+                                   const std::vector<SavingsEntry> &savings = {});
+
+    // Filters savings transfers whose date falls in the given "YYYY-MM" month.
+    std::vector<SavingsEntry> filterSavingsByMonth(const std::vector<SavingsEntry> &savings,
+                                                   const std::string &yearMonth);
+
+    // Returns net savings change (deposits - withdrawals) during the given "YYYY-MM" month.
+    double computeMonthlySavingsNet(const std::vector<SavingsEntry> &savings,
+                                    const std::string &yearMonth);
+
+    // -------------------------------------------------------------------------
+    // Per-Payment-Mode Balances (Task 4)
+    // -------------------------------------------------------------------------
+
+    // Returns the balance for a single payment mode (income - expense).
+    double computePaymentModeBalance(const std::vector<Transaction> &txns,
+                                     const std::string &paymentMode);
+
+    // Returns the balance for a single payment mode including savings transfers.
+    double computePaymentModeBalance(const std::vector<Transaction> &txns,
+                                     const std::vector<SavingsEntry> &savings,
+                                     const std::string &paymentMode);
+
+    // Computes balances for all payment modes (preserving knownModes order first,
+    // plus any additional modes found in transactions or savings entries).
+    std::vector<PaymentModeBalance> computeAllPaymentModeBalances(
+        const std::vector<Transaction> &txns,
+        const std::vector<SavingsEntry> &savings = {},
+        const std::vector<std::string> &knownModes = {});
+
+    // -------------------------------------------------------------------------
+    // Balance Guard / Validation (Task 11)
+    // -------------------------------------------------------------------------
+
+    // Checks whether adding or editing a transaction keeps balances non-negative.
+    // Pass excludeTxnId when editing an existing transaction so its prior effect is excluded.
+    // Set perPaymentMode = true to also enforce the chosen payment mode's individual balance.
+    BalanceCheckResult validateTransactionBalance(
+        const std::vector<Transaction> &txns,
+        const Transaction &candidate,
+        const std::vector<SavingsEntry> &savings = {},
+        const std::string &excludeTxnId = "",
+        bool perPaymentMode = false);
+
+    // Checks whether deleting an existing transaction (e.g., an INCOME) would make balance negative.
+    BalanceCheckResult validateTransactionDeletion(
+        const std::vector<Transaction> &txns,
+        const std::string &txnId,
+        const std::vector<SavingsEntry> &savings = {},
+        bool perPaymentMode = false);
+
+    // Checks whether a Savings wallet deposit/withdrawal is backed by sufficient funds.
+    BalanceCheckResult validateSavingsTransfer(
+        const std::vector<Transaction> &txns,
+        const std::vector<SavingsEntry> &savings,
+        const SavingsEntry &entry,
+        bool perPaymentMode = false);
 }

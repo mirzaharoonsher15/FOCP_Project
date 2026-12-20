@@ -272,6 +272,89 @@ namespace
 
         return result;
     }
+
+    std::string formatAmount2(double value)
+    {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2) << value;
+        return oss.str();
+    }
+
+    double computeSavingsNetInternal(const std::vector<SavingsEntry>& savings)
+    {
+        double balance = 0.0;
+        for (const SavingsEntry& s : savings)
+        {
+            if (s.direction == SavingsDir::DEPOSIT)
+            {
+                balance += s.amount;
+            }
+            else
+            {
+                balance -= s.amount;
+            }
+        }
+        return balance;
+    }
+
+    double computeAvailableBalanceExcluding(const std::vector<Transaction>& txns,
+                                            const std::vector<SavingsEntry>& savings,
+                                            const std::string& excludeTxnId)
+    {
+        double net = 0.0;
+        for (const Transaction& t : txns)
+        {
+            if (!excludeTxnId.empty() && t.txnId == excludeTxnId)
+            {
+                continue;
+            }
+            net += (t.type == TxnType::INCOME) ? t.amount : -t.amount;
+        }
+        return net - computeSavingsNetInternal(savings);
+    }
+
+    double computeModeBalanceExcluding(const std::vector<Transaction>& txns,
+                                       const std::vector<SavingsEntry>& savings,
+                                       const std::string& paymentMode,
+                                       const std::string& excludeTxnId)
+    {
+        double balance = 0.0;
+        for (const Transaction& t : txns)
+        {
+            if (!excludeTxnId.empty() && t.txnId == excludeTxnId)
+            {
+                continue;
+            }
+            const std::string mode = trim(t.paymentMode).empty() ? "Cash" : t.paymentMode;
+            if (equalsIgnoreCase(mode, paymentMode))
+            {
+                balance += (t.type == TxnType::INCOME) ? t.amount : -t.amount;
+            }
+        }
+
+        for (const SavingsEntry& s : savings)
+        {
+            if (equalsIgnoreCase(s.paymentMode, paymentMode))
+            {
+                balance += (s.direction == SavingsDir::WITHDRAW) ? s.amount : -s.amount;
+            }
+        }
+        return balance;
+    }
+
+    Analytics::BalanceCheckResult makeBalanceError(double available,
+                                                   double required,
+                                                   double shortfall,
+                                                   const std::string& message)
+    {
+        Analytics::BalanceCheckResult res;
+        res.allowed = false;
+        res.availableBalance = available;
+        res.requiredAmount = required;
+        res.shortfall = shortfall;
+        res.errorMessage = message;
+        return res;
+    }
 } // namespace
 
 namespace Analytics
@@ -999,5 +1082,388 @@ namespace Analytics
         });
 
         return flags;
+    }
+
+    SavingsStats computeSavingsStats(const std::vector<SavingsEntry>& savings)
+    {
+        SavingsStats stats;
+        for (const SavingsEntry& s : savings)
+        {
+            if (s.direction == SavingsDir::DEPOSIT)
+            {
+                stats.totalDeposited += s.amount;
+                ++stats.depositCount;
+            }
+            else
+            {
+                stats.totalWithdrawn += s.amount;
+                ++stats.withdrawalCount;
+            }
+        }
+        stats.savingsBalance = stats.totalDeposited - stats.totalWithdrawn;
+        return stats;
+    }
+
+    double computeSavingsBalance(const std::vector<SavingsEntry>& savings)
+    {
+        return computeSavingsNetInternal(savings);
+    }
+
+    double computeNetBalance(const std::vector<Transaction>& txns)
+    {
+        return calculateTotal(txns, TxnType::INCOME) - calculateTotal(txns, TxnType::EXPENSE);
+    }
+
+    double computeAvailableBalance(const std::vector<Transaction>& txns,
+                                   const std::vector<SavingsEntry>& savings)
+    {
+        return computeNetBalance(txns) - computeSavingsNetInternal(savings);
+    }
+
+    std::vector<SavingsEntry> filterSavingsByMonth(const std::vector<SavingsEntry>& savings,
+                                                   const std::string& yearMonth)
+    {
+        int y = 0;
+        int m = 0;
+        const std::string ym = trim(yearMonth);
+        if (!parseYearMonth(ym, y, m))
+        {
+            return {};
+        }
+
+        std::vector<SavingsEntry> result;
+        for (const SavingsEntry& s : savings)
+        {
+            int sy = 0;
+            int sm = 0;
+            int sd = 0;
+            if (parseDate(s.date, sy, sm, sd) && sy == y && sm == m)
+            {
+                result.push_back(s);
+            }
+        }
+        return result;
+    }
+
+    double computeMonthlySavingsNet(const std::vector<SavingsEntry>& savings,
+                                    const std::string& yearMonth)
+    {
+        return computeSavingsNetInternal(filterSavingsByMonth(savings, yearMonth));
+    }
+
+    double computePaymentModeBalance(const std::vector<Transaction>& txns,
+                                     const std::string& paymentMode)
+    {
+        return computeModeBalanceExcluding(txns, {}, paymentMode, "");
+    }
+
+    double computePaymentModeBalance(const std::vector<Transaction>& txns,
+                                     const std::vector<SavingsEntry>& savings,
+                                     const std::string& paymentMode)
+    {
+        return computeModeBalanceExcluding(txns, savings, paymentMode, "");
+    }
+
+    std::vector<PaymentModeBalance> computeAllPaymentModeBalances(
+        const std::vector<Transaction>& txns,
+        const std::vector<SavingsEntry>& savings,
+        const std::vector<std::string>& knownModes)
+    {
+        std::vector<PaymentModeBalance> result;
+        std::unordered_map<std::string, std::size_t> indexByKey;
+
+        auto getOrCreate = [&](const std::string& rawMode) -> PaymentModeBalance& {
+            std::string label = trim(rawMode);
+            if (label.empty())
+            {
+                label = "Cash";
+            }
+            const std::string key = toLowerCopy(label);
+            auto it = indexByKey.find(key);
+            if (it == indexByKey.end())
+            {
+                const std::size_t idx = result.size();
+                indexByKey.emplace(key, idx);
+                PaymentModeBalance entry;
+                entry.paymentMode = label;
+                result.push_back(std::move(entry));
+                return result.back();
+            }
+            return result[it->second];
+        };
+
+        for (const std::string& m : knownModes)
+        {
+            const std::string clean = trim(m);
+            if (!clean.empty() && !equalsIgnoreCase(clean, SAVINGS_WALLET))
+            {
+                getOrCreate(clean);
+            }
+        }
+
+        for (const Transaction& t : txns)
+        {
+            PaymentModeBalance& entry = getOrCreate(t.paymentMode);
+            if (t.type == TxnType::INCOME)
+            {
+                entry.totalIncome += t.amount;
+            }
+            else
+            {
+                entry.totalExpense += t.amount;
+            }
+        }
+
+        for (const SavingsEntry& s : savings)
+        {
+            if (trim(s.paymentMode).empty())
+            {
+                continue;
+            }
+            PaymentModeBalance& entry = getOrCreate(s.paymentMode);
+            if (s.direction == SavingsDir::DEPOSIT)
+            {
+                entry.savingsDeposited += s.amount;
+            }
+            else
+            {
+                entry.savingsWithdrawn += s.amount;
+            }
+        }
+
+        for (PaymentModeBalance& entry : result)
+        {
+            entry.balance = entry.totalIncome - entry.totalExpense -
+                            entry.savingsDeposited + entry.savingsWithdrawn;
+        }
+
+        return result;
+    }
+
+    BalanceCheckResult validateTransactionBalance(
+        const std::vector<Transaction>& txns,
+        const Transaction& candidate,
+        const std::vector<SavingsEntry>& savings,
+        const std::string& excludeTxnId,
+        bool perPaymentMode)
+    {
+        if (!std::isfinite(candidate.amount) || candidate.amount <= 0.0)
+        {
+            return makeBalanceError(0.0, candidate.amount, 0.0,
+                                    "Transaction amount must be greater than 0.");
+        }
+
+        const std::string mode = trim(candidate.paymentMode).empty() ? "Cash" : trim(candidate.paymentMode);
+        if (equalsIgnoreCase(mode, SAVINGS_WALLET))
+        {
+            return makeBalanceError(0.0, candidate.amount, 0.0,
+                                    "Savings is a separate wallet and cannot be used as a payment mode.");
+        }
+
+        const double overallBefore = computeAvailableBalanceExcluding(txns, savings, excludeTxnId);
+
+        if (perPaymentMode)
+        {
+            const double modeBefore = computeModeBalanceExcluding(txns, savings, mode, excludeTxnId);
+            if (candidate.type == TxnType::EXPENSE && candidate.amount > modeBefore + 1e-9)
+            {
+                const double shortfall = candidate.amount - std::max(0.0, modeBefore);
+                return makeBalanceError(
+                    modeBefore,
+                    candidate.amount,
+                    shortfall,
+                    "Insufficient balance in " + mode + " (available: " +
+                        formatAmount2(modeBefore) + ", required: " +
+                        formatAmount2(candidate.amount) + ").");
+            }
+
+            if (candidate.type == TxnType::INCOME && !excludeTxnId.empty() &&
+                modeBefore + candidate.amount < -1e-9)
+            {
+                const double shortfall = -(modeBefore + candidate.amount);
+                return makeBalanceError(
+                    modeBefore,
+                    shortfall,
+                    shortfall,
+                    "Cannot reduce income in " + mode + " below already-spent/saved funds (shortfall: " +
+                        formatAmount2(shortfall) + ").");
+            }
+        }
+
+        if (candidate.type == TxnType::EXPENSE)
+        {
+            if (candidate.amount > overallBefore + 1e-9)
+            {
+                const double shortfall = candidate.amount - std::max(0.0, overallBefore);
+                return makeBalanceError(
+                    overallBefore,
+                    candidate.amount,
+                    shortfall,
+                    "Expense exceeds available balance (available: " +
+                        formatAmount2(overallBefore) + ", required: " +
+                        formatAmount2(candidate.amount) + ").");
+            }
+
+            BalanceCheckResult ok;
+            ok.allowed = true;
+            ok.availableBalance = perPaymentMode
+                                      ? computeModeBalanceExcluding(txns, savings, mode, excludeTxnId)
+                                      : overallBefore;
+            ok.requiredAmount = candidate.amount;
+            return ok;
+        }
+
+        // Editing an existing INCOME to a lower amount could make overall balance negative.
+        if (!excludeTxnId.empty() && overallBefore + candidate.amount < -1e-9)
+        {
+            const double shortfall = -(overallBefore + candidate.amount);
+            return makeBalanceError(
+                overallBefore,
+                shortfall,
+                shortfall,
+                "Cannot reduce income below already-spent/saved balance (shortfall: " +
+                    formatAmount2(shortfall) + ").");
+        }
+
+        BalanceCheckResult ok;
+        ok.allowed = true;
+        ok.availableBalance = overallBefore;
+        ok.requiredAmount = candidate.amount;
+        return ok;
+    }
+
+    BalanceCheckResult validateTransactionDeletion(
+        const std::vector<Transaction>& txns,
+        const std::string& txnId,
+        const std::vector<SavingsEntry>& savings,
+        bool perPaymentMode)
+    {
+        auto it = std::find_if(txns.begin(), txns.end(), [&](const Transaction& t) {
+            return t.txnId == txnId;
+        });
+        if (it == txns.end())
+        {
+            return makeBalanceError(0.0, 0.0, 0.0, "Transaction ID not found.");
+        }
+
+        const double overallBefore = computeAvailableBalance(txns, savings);
+        if (it->type == TxnType::EXPENSE)
+        {
+            BalanceCheckResult ok;
+            ok.allowed = true;
+            ok.availableBalance = overallBefore;
+            return ok;
+        }
+
+        if (perPaymentMode)
+        {
+            const std::string mode = trim(it->paymentMode).empty() ? "Cash" : trim(it->paymentMode);
+            const double modeAfter = computeModeBalanceExcluding(txns, savings, mode, txnId);
+            if (modeAfter < -1e-9)
+            {
+                const double shortfall = -modeAfter;
+                return makeBalanceError(
+                    computeModeBalanceExcluding(txns, savings, mode, ""),
+                    it->amount,
+                    shortfall,
+                    "Deleting this income would make " + mode + " balance negative (shortfall: " +
+                        formatAmount2(shortfall) + ").");
+            }
+        }
+
+        const double overallAfter = computeAvailableBalanceExcluding(txns, savings, txnId);
+        if (overallAfter < -1e-9)
+        {
+            const double shortfall = -overallAfter;
+            return makeBalanceError(
+                overallBefore,
+                it->amount,
+                shortfall,
+                "Deleting this income would make available balance negative (shortfall: " +
+                    formatAmount2(shortfall) + ").");
+        }
+
+        BalanceCheckResult ok;
+        ok.allowed = true;
+        ok.availableBalance = overallBefore;
+        return ok;
+    }
+
+    BalanceCheckResult validateSavingsTransfer(
+        const std::vector<Transaction>& txns,
+        const std::vector<SavingsEntry>& savings,
+        const SavingsEntry& entry,
+        bool perPaymentMode)
+    {
+        if (!std::isfinite(entry.amount) || entry.amount <= 0.0)
+        {
+            return makeBalanceError(0.0, entry.amount, 0.0,
+                                    "Savings transfer amount must be greater than 0.");
+        }
+
+        const std::string mode = trim(entry.paymentMode);
+        if (mode.empty() || equalsIgnoreCase(mode, SAVINGS_WALLET))
+        {
+            return makeBalanceError(0.0, entry.amount, 0.0,
+                                    "Select a valid payment mode for the savings transfer.");
+        }
+
+        if (entry.direction == SavingsDir::DEPOSIT)
+        {
+            if (perPaymentMode)
+            {
+                const double modeBal = computePaymentModeBalance(txns, savings, mode);
+                if (entry.amount > modeBal + 1e-9)
+                {
+                    const double shortfall = entry.amount - std::max(0.0, modeBal);
+                    return makeBalanceError(
+                        modeBal,
+                        entry.amount,
+                        shortfall,
+                        "Insufficient balance in " + mode + " to deposit into Savings (available: " +
+                            formatAmount2(modeBal) + ", required: " +
+                            formatAmount2(entry.amount) + ").");
+                }
+            }
+
+            const double available = computeAvailableBalance(txns, savings);
+            if (entry.amount > available + 1e-9)
+            {
+                const double shortfall = entry.amount - std::max(0.0, available);
+                return makeBalanceError(
+                    available,
+                    entry.amount,
+                    shortfall,
+                    "Deposit exceeds available balance (available: " +
+                        formatAmount2(available) + ", required: " +
+                        formatAmount2(entry.amount) + ").");
+            }
+
+            BalanceCheckResult ok;
+            ok.allowed = true;
+            ok.availableBalance = available;
+            ok.requiredAmount = entry.amount;
+            return ok;
+        }
+
+        // WITHDRAW: Savings wallet -> payment mode
+        const double savingsBal = computeSavingsBalance(savings);
+        if (entry.amount > savingsBal + 1e-9)
+        {
+            const double shortfall = entry.amount - std::max(0.0, savingsBal);
+            return makeBalanceError(
+                savingsBal,
+                entry.amount,
+                shortfall,
+                "Withdrawal exceeds Savings wallet balance (available: " +
+                    formatAmount2(savingsBal) + ", required: " +
+                    formatAmount2(entry.amount) + ").");
+        }
+
+        BalanceCheckResult ok;
+        ok.allowed = true;
+        ok.availableBalance = savingsBal;
+        ok.requiredAmount = entry.amount;
+        return ok;
     }
 } // namespace Analytics
