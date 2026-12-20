@@ -68,4 +68,5 @@ namespace ConsoleUI
                       const std::string &currency);
     void showSavingsSummary(const Analytics::SavingsStats &s, const std::string &currency);
     void showSavingsHistory(const std::vector<SavingsEntry> &list, const std::string &currency);
+    
 }
