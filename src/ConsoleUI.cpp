@@ -471,9 +471,14 @@ namespace ConsoleUI
             warning("No debts to show.");
             return;
         }
-        const std::string line(91, '-');
+        // The Person column grows to fit the longest name (between 10 and 40 characters).
+        std::size_t nameWidth = 10;
+        for (const DebtRecord &d : debts)
+            nameWidth = std::max(nameWidth, std::min<std::size_t>(40, d.person.size()));
+        nameWidth += 2;
+        const std::string line(78 + nameWidth, '-');
         std::cout << paint(line, Color::GRAY) << "\n"
-                  << paint(cell("ID", 7) + cell("Person", 13) + cell("Direction", 13) + cell("Due Date", 11) +
+                  << paint(cell("ID", 7) + cell("Person", nameWidth) + cell("Direction", 13) + cell("Due Date", 11) +
                                rjust("Amount", 13) + rjust("Paid", 13) + rjust("Left", 13) + "  Status",
                            Color::BOLD)
                   << "\n" << paint(line, Color::GRAY) << "\n";
@@ -490,7 +495,7 @@ namespace ConsoleUI
             const char *status = settled ? "Settled" : overdue ? "Overdue" : paid > 0.005 ? "Part Paid" : "Open";
             const Color color = settled ? Color::GREEN : overdue ? Color::RED : paid > 0.005 ? Color::YELLOW : Color::BOLD;
 
-            std::cout << cell(d.id, 7) << cell(d.person, 13) << cell(lent ? "They Owe Me" : "I Owe Them", 13)
+            std::cout << cell(d.id, 7) << cell(d.person, nameWidth) << cell(lent ? "They Owe Me" : "I Owe Them", 13)
                       << cell(d.dueDate.empty() ? "-" : d.dueDate, 11) << col(d.amount) << col(paid) << col(left) << "  "
                       << paint(status, color) << "\n";
 
