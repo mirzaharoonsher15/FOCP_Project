@@ -145,25 +145,35 @@ namespace Analytics
     // Budget Burn Rate & Diagnostics
     // -------------------------------------------------------------------------
 
+    // Date of the earliest transaction ("YYYY-MM-DD"), or "" if there is none.
+    // startDate (the last parameter of the budget and comparison functions below) is the first day
+    // of tracking: in that first month the monthly limit is prorated to the days from startDate
+    // to the end of the month, and burn rates and comparisons count days from startDate.
+    // An empty startDate keeps the old behaviour (the month starts on the 1st).
+    std::string findFirstTransactionDate(const std::vector<Transaction> &txns);
+
     // Computes burn rate, projected spend, safe daily allowance, and exhaustion estimate
     // for a single category budget in "YYYY-MM" relative to referenceDate ("YYYY-MM-DD",
     // defaults to today's local date when empty).
     BudgetDiagnostics computeBudgetDiagnostics(const std::vector<Transaction> &txns,
                                                const CategoryBudget &budget,
                                                const std::string &yearMonth,
-                                               const std::string &referenceDate = "");
+                                               const std::string &referenceDate = "",
+        const std::string &startDate = "");
 
     // Computes BudgetDiagnostics for every configured CategoryBudget.
     std::vector<BudgetDiagnostics> computeAllBudgetDiagnostics(
         const std::vector<Transaction> &txns,
         const std::vector<CategoryBudget> &budgets,
         const std::string &yearMonth,
-        const std::string &referenceDate = "");
+        const std::string &referenceDate = "",
+        const std::string &startDate = "");
 
     // Computes overall daily expense burn rate across all categories in "YYYY-MM".
     double computeOverallDailyBurnRate(const std::vector<Transaction> &txns,
                                        const std::string &yearMonth,
-                                       const std::string &referenceDate = "");
+                                       const std::string &referenceDate = "",
+        const std::string &startDate = "");
 
     // -------------------------------------------------------------------------
     // Month-over-Month (MoM) Comparison
@@ -174,13 +184,15 @@ namespace Analytics
     MoMComparison computeMoMComparison(const std::vector<Transaction> &txns,
                                        const std::string &currentMonth,
                                        const std::string &referenceDate = "",
-                                       const std::string &category = "");
+                                       const std::string &category = "",
+        const std::string &startDate = "");
 
     // Computes MoM comparisons for every expense category present in either month.
     std::vector<CategoryMoM> computeCategoryMoMComparisons(
         const std::vector<Transaction> &txns,
         const std::string &currentMonth,
-        const std::string &referenceDate = "");
+        const std::string &referenceDate = "",
+        const std::string &startDate = "");
 
     // -------------------------------------------------------------------------
     // Outlier / Anomaly Detection

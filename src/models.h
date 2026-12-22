@@ -148,7 +148,10 @@ struct FilterCriteria {
 
 struct BudgetDiagnostics {
     std::string category;
-    double limit = 0.0;
+    double limit = 0.0;               // limit for the tracked part of the month (prorated)
+    double monthlyLimit = 0.0;        // NEW: the full monthly limit the user set
+    int timelineDays = 0;             // NEW: days of this month that are tracked
+    int monthDays = 0;                // NEW: days in the calendar month
     double spent = 0.0;
     double remaining = 0.0;
     double utilizationPct = 0.0;
@@ -167,6 +170,7 @@ struct OutlierFlag {
 };
 
 struct MoMComparison {
+    bool hasPreviousData = true;      // NEW: false if tracking started after the previous month
     std::string currentMonth;
     std::string previousMonth;
     int comparedDays = 0;

@@ -738,6 +738,11 @@ namespace ConsoleUI
             std::cout << "\n";
             showBar(b.category, std::min(b.spent, b.limit), b.limit,
                     paint(pct.str(), over ? Color::RED : warn ? Color::YELLOW : Color::GREEN));
+            if (b.monthDays > 0 && b.timelineDays < b.monthDays)
+                std::cout << paint("  Monthly Budget " + money(b.monthlyLimit, currency) + " counted for " +
+                                       std::to_string(b.timelineDays) + " of " + std::to_string(b.monthDays) +
+                                       " days (tracking started this month)", Color::GRAY)
+                          << "\n";
             std::cout << "  Spent: " << money(b.spent, currency) << " of " << money(b.limit, currency)
                       << "\n  Daily Burn Rate: " << money(b.dailyBurnRate, currency)
                       << "   Projected Month Spend: " << money(b.projectedMonthSpend, currency)
@@ -749,6 +754,12 @@ namespace ConsoleUI
 
     void showMoM(const std::string &label, const MoMComparison &m, const std::string &currency)
     {
+        if (!m.hasPreviousData)
+        {
+            std::cout << fit(label, 15) << "No data for " << m.previousMonth << " (tracking started later). Spent so far: "
+                      << money(m.currentSpend, currency) << "\n";
+            return;
+        }
         std::ostringstream change;
         change << std::showpos << std::fixed << std::setprecision(2) << m.deltaAmount;
         if (m.previousSpend > 0)

@@ -41,6 +41,10 @@ namespace
     std::string today() { return DateUtils::getCurrentDate(); }
     std::string thisMonth() { return DateUtils::getYearMonth(today()); }
 
+    // The day of the first transaction. Budgets and comparisons count days from here, so a
+    // month that was started on the 20th is measured from the 20th, not from the 1st.
+    std::string trackingStart();
+
     std::string num(double v)
     {
         std::ostringstream os;
@@ -196,6 +200,8 @@ namespace
     }
 
     // ---------------- Loading and saving ----------------
+    std::string trackingStart() { return Analytics::findFirstTransactionDate(txns); }
+
     void saveTxns()
     {
         CsvData d{{"TxnID", "Date", "Time", "Type", "Category", "PaymentMode", "Tags", "Description", "Amount"}};
@@ -799,11 +805,15 @@ namespace
     void budgetMenu()
     {
         ui::header("Budgets");
-        ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth()), config.currencySymbol);
+        const std::string start = trackingStart();
+        if (!start.empty() && start.substr(0, 7) == thisMonth() && start.substr(8, 2) != "01")
+            ui::hint("Your first transaction was on " + start + ", so budgets for this month are counted from that day "
+                     "(the monthly limit is scaled to the days that are left).");
+        ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth(), "", start), config.currencySymbol);
         if (!ui::confirm("Set or change a budget?", "A budget is the most you plan to spend on one category in a month."))
             return;
         const std::string category = chooseCategory("Budget Category");
-        const double limit = ui::readAmount("Monthly limit: ", "The most you want to spend on this category in one month.");
+        const double limit = ui::readAmount("Monthly limit: ", "The most you want to spend on this category in one full month. If you started part-way through a month, it is scaled to the days you track.");
         const double alert = ui::readInt("Warn at what percent (1-100): ", 1, 100,
                                          "You get a warning when spending reaches this part of the limit. 80 is a good start.") / 100.0;
         auto it = std::find_if(budgets.begin(), budgets.end(),
@@ -877,6 +887,18 @@ namespace
             r.amount = ui::readAmount("Amount: ", "How much is paid each month. Type only the number.");
             r.billingDay = ui::readInt("Billing day (1-31): ", 1, 31,
                                        "The day of the month it is paid. In short months the last day of the month is used.");
+            // If this month's billing day has already passed, do not add a back-dated payment
+            // (it would also move the tracking start date). The first payment is next month.
+            {
+                const std::string date = today();
+                const int dayNow = std::stoi(date.substr(8, 2));
+                const int lastDay = DateUtils::daysInMonth(std::stoi(date.substr(0, 4)), std::stoi(date.substr(5, 2)));
+                if (std::min(r.billingDay, lastDay) < dayNow)
+                {
+                    r.lastProcessedMonth = thisMonth();
+                    ui::hint("This month's billing day has already passed, so the first payment will be added next month.");
+                }
+            }
             rules.push_back(r);
             saveRules();
             processRecurring();
@@ -1462,9 +1484,14 @@ int main(int argc, char *argv[])
         case 8:
             ui::header("Month-Over-Month Comparison");
             ui::hint("Spending so far this month, compared with the same number of days last month.");
-            ui::showMoM("All Expenses", Analytics::computeMoMComparison(txns, thisMonth()), config.currencySymbol);
-            for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth()))
-                ui::showMoM(c.category, c.comparison, config.currencySymbol);
+            {
+                const std::string start = trackingStart();
+                const auto overall = Analytics::computeMoMComparison(txns, thisMonth(), "", "", start);
+                ui::showMoM("All Expenses", overall, config.currencySymbol);
+                if (overall.hasPreviousData)
+                    for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth(), "", start))
+                        ui::showMoM(c.category, c.comparison, config.currencySymbol);
+            }
             break;
         case 9:
             ui::header("Unusual Expenses");

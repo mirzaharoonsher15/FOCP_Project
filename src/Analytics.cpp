@@ -195,6 +195,53 @@ namespace
         return true;
     }
 
+    // Like resolveMonthDays, but days are counted from the tracking start date.
+    //   firstDay      first day of the month that is tracked (1, or the start date's day in the first month)
+    //   timelineDays  tracked days in the month (firstDay .. end of month)
+    //   elapsedDays   tracked days up to the reference date
+    //   remainingDays tracked days still to come
+    //   monthDays     days in the calendar month
+    // With an empty startDate this behaves exactly like resolveMonthDays.
+    bool resolveTimeline(const std::string& targetMonth,
+                         const std::string& referenceDate,
+                         const std::string& startDate,
+                         int& firstDay,
+                         int& elapsedDays,
+                         int& remainingDays,
+                         int& timelineDays,
+                         int& monthDays)
+    {
+        int monthElapsed = 0;
+        int monthRemaining = 0;
+        if (!resolveMonthDays(targetMonth, referenceDate, monthElapsed, monthRemaining, monthDays))
+        {
+            return false;
+        }
+        int targetYear = 0;
+        int targetMon = 0;
+        parseYearMonth(targetMonth, targetYear, targetMon);
+        firstDay = 1;
+        int sy = 0;
+        int sm = 0;
+        int sd = 0;
+        if (!startDate.empty() && parseDate(startDate, sy, sm, sd))
+        {
+            if (sy == targetYear && sm == targetMon)
+            {
+                firstDay = sd;
+            }
+            else if (sy > targetYear || (sy == targetYear && sm > targetMon))
+            {
+                firstDay = monthDays + 1; // tracking had not started yet in this month
+            }
+        }
+        timelineDays = std::max(0, monthDays - firstDay + 1);
+        elapsedDays = std::max(0, std::min(timelineDays, monthElapsed - firstDay + 1));
+        remainingDays = timelineDays - elapsedDays;
+        return true;
+    }
+
+
     int compareDateTimeAsc(const Transaction& a, const Transaction& b)
     {
         if (a.date != b.date)
@@ -716,13 +763,32 @@ namespace Analytics
         return result;
     }
 
+    // Earliest transaction date (see Analytics.h).
+    std::string findFirstTransactionDate(const std::vector<Transaction>& txns)
+    {
+        std::string first;
+        for (const Transaction& t : txns)
+        {
+            int y = 0;
+            int m = 0;
+            int d = 0;
+            if (parseDate(t.date, y, m, d) && (first.empty() || t.date < first))
+            {
+                first = t.date;
+            }
+        }
+        return first;
+    }
+
     BudgetDiagnostics computeBudgetDiagnostics(const std::vector<Transaction>& txns,
                                                const CategoryBudget& budget,
                                                const std::string& yearMonth,
-                                               const std::string& referenceDate)
+                                               const std::string& referenceDate,
+                                               const std::string& startDate)
     {
         BudgetDiagnostics diag;
         diag.category = budget.category;
+        diag.monthlyLimit = budget.monthlyLimit;
         diag.limit = budget.monthlyLimit;
 
         const std::string ym = trim(yearMonth);
@@ -731,6 +797,24 @@ namespace Analytics
         if (!parseYearMonth(ym, targetYear, targetMonth))
         {
             return diag;
+        }
+
+        // Days are counted from the tracking start date, not from the 1st of the month.
+        int firstDay = 1;
+        int elapsedDays = 0;
+        int remainingDays = 0;
+        int timelineDays = 0;
+        int monthDays = 0;
+        resolveTimeline(ym, referenceDate, startDate, firstDay, elapsedDays, remainingDays, timelineDays, monthDays);
+        diag.timelineDays = timelineDays;
+        diag.monthDays = monthDays;
+
+        // Only the tracked part of the month gets a budget: 30000 for a 30-day month,
+        // with 17 tracked days, becomes 17000.
+        if (monthDays > 0)
+        {
+            diag.limit = std::round(budget.monthlyLimit * static_cast<double>(timelineDays) /
+                                    static_cast<double>(monthDays) * 100.0) / 100.0;
         }
 
         for (const Transaction& t : txns)
@@ -754,15 +838,10 @@ namespace Analytics
             diag.utilizationPct = (diag.spent / diag.limit) * 100.0;
         }
 
-        int elapsedDays = 0;
-        int remainingDays = 0;
-        int totalDays = 0;
-        resolveMonthDays(ym, referenceDate, elapsedDays, remainingDays, totalDays);
-
         if (elapsedDays > 0)
         {
             diag.dailyBurnRate = diag.spent / static_cast<double>(elapsedDays);
-            diag.projectedMonthSpend = diag.dailyBurnRate * static_cast<double>(totalDays);
+            diag.projectedMonthSpend = diag.dailyBurnRate * static_cast<double>(timelineDays);
         }
         else
         {
@@ -796,7 +875,6 @@ namespace Analytics
             (budget.alertThreshold > 0.0 && budget.alertThreshold <= 1.0)
                 ? budget.alertThreshold
                 : 0.75;
-
         if (diag.limit <= 0.0)
         {
             diag.status = (diag.spent > 0.0) ? BudgetStatus::EXCEEDED : BudgetStatus::HEALTHY;
@@ -813,7 +891,6 @@ namespace Analytics
         {
             diag.status = BudgetStatus::HEALTHY;
         }
-
         return diag;
     }
 
@@ -821,30 +898,34 @@ namespace Analytics
         const std::vector<Transaction>& txns,
         const std::vector<CategoryBudget>& budgets,
         const std::string& yearMonth,
-        const std::string& referenceDate)
+        const std::string& referenceDate,
+        const std::string& startDate)
     {
         std::vector<BudgetDiagnostics> results;
         results.reserve(budgets.size());
         for (const CategoryBudget& b : budgets)
         {
-            results.push_back(computeBudgetDiagnostics(txns, b, yearMonth, referenceDate));
+            results.push_back(computeBudgetDiagnostics(txns, b, yearMonth, referenceDate, startDate));
         }
         return results;
     }
 
     double computeOverallDailyBurnRate(const std::vector<Transaction>& txns,
                                        const std::string& yearMonth,
-                                       const std::string& referenceDate)
+                                       const std::string& referenceDate,
+                                       const std::string& startDate)
     {
         const std::string ym = trim(yearMonth);
+        int firstDay = 1;
         int elapsedDays = 0;
         int remainingDays = 0;
-        int totalDays = 0;
-        if (!resolveMonthDays(ym, referenceDate, elapsedDays, remainingDays, totalDays) || elapsedDays <= 0)
+        int timelineDays = 0;
+        int monthDays = 0;
+        if (!resolveTimeline(ym, referenceDate, startDate, firstDay, elapsedDays, remainingDays, timelineDays, monthDays) ||
+            elapsedDays <= 0)
         {
             return 0.0;
         }
-
         const std::vector<Transaction> monthTxns = filterByMonth(txns, ym);
         const double totalExpense = calculateTotal(monthTxns, TxnType::EXPENSE);
         return totalExpense / static_cast<double>(elapsedDays);
@@ -853,7 +934,8 @@ namespace Analytics
     MoMComparison computeMoMComparison(const std::vector<Transaction>& txns,
                                        const std::string& currentMonth,
                                        const std::string& referenceDate,
-                                       const std::string& category)
+                                       const std::string& category,
+                                       const std::string& startDate)
     {
         MoMComparison cmp;
         const std::string curYm = trim(currentMonth);
@@ -863,27 +945,38 @@ namespace Analytics
         {
             return cmp;
         }
-
         const std::string prevYm = previousYearMonth(curYm);
         int prevYear = 0;
         int prevMon = 0;
         parseYearMonth(prevYm, prevYear, prevMon);
 
+        // Compare the same calendar days of both months, counted from the tracking start date.
+        int firstDay = 1;
         int elapsedDays = 0;
         int remainingDays = 0;
-        int totalDays = 0;
-        resolveMonthDays(curYm, referenceDate, elapsedDays, remainingDays, totalDays);
-
+        int timelineDays = 0;
+        int monthDays = 0;
+        resolveTimeline(curYm, referenceDate, startDate, firstDay, elapsedDays, remainingDays, timelineDays, monthDays);
         cmp.currentMonth = curYm;
         cmp.previousMonth = prevYm;
         cmp.comparedDays = elapsedDays;
+
+        // If tracking started after the previous month ended, there is nothing to compare with.
+        int sy = 0;
+        int sm = 0;
+        int sd = 0;
+        if (!startDate.empty() && parseDate(startDate, sy, sm, sd) &&
+            (sy > prevYear || (sy == prevYear && sm > prevMon)))
+        {
+            cmp.hasPreviousData = false;
+        }
 
         const std::string catFilter = trim(category);
         if (elapsedDays <= 0)
         {
             return cmp;
         }
-
+        const int lastDay = firstDay + elapsedDays - 1;
         for (const Transaction& t : txns)
         {
             if (t.type != TxnType::EXPENSE)
@@ -894,15 +987,13 @@ namespace Analytics
             {
                 continue;
             }
-
             int y = 0;
             int m = 0;
             int d = 0;
-            if (!parseDate(t.date, y, m, d) || d > elapsedDays)
+            if (!parseDate(t.date, y, m, d) || d < firstDay || d > lastDay)
             {
                 continue;
             }
-
             if (y == curYear && m == curMon)
             {
                 cmp.currentSpend += t.amount;
@@ -912,7 +1003,6 @@ namespace Analytics
                 cmp.previousSpend += t.amount;
             }
         }
-
         cmp.deltaAmount = cmp.currentSpend - cmp.previousSpend;
         if (cmp.previousSpend > 0.0)
         {
@@ -926,14 +1016,14 @@ namespace Analytics
         {
             cmp.deltaPercentage = 0.0;
         }
-
         return cmp;
     }
 
     std::vector<CategoryMoM> computeCategoryMoMComparisons(
         const std::vector<Transaction>& txns,
         const std::string& currentMonth,
-        const std::string& referenceDate)
+        const std::string& referenceDate,
+        const std::string& startDate)
     {
         const std::string curYm = trim(currentMonth);
         int curYear = 0;
@@ -983,7 +1073,7 @@ namespace Analytics
         {
             CategoryMoM item;
             item.category = kv.second;
-            item.comparison = computeMoMComparison(txns, curYm, referenceDate, kv.second);
+            item.comparison = computeMoMComparison(txns, curYm, referenceDate, kv.second, startDate);
             results.push_back(std::move(item));
         }
 
