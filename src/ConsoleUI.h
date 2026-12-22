@@ -46,7 +46,7 @@ namespace ConsoleUI
     // newItemHint replaces the sentence that explains what typing a new word does.
     std::string pickFromList(const std::string &title, const std::vector<std::string> &items,
                              const std::string &hintText, bool allowNew, bool allowSkip,
-                             const std::string &newItemHint = "");
+                             const std::string &newItemHint = "", const std::string &skipText = " Press Enter to skip.");
 
     // Pick several items: numbers separated by commas and/or new words (used for keywords).
     std::vector<std::string> pickMultiple(const std::string &title, const std::vector<std::string> &items,
@@ -69,9 +69,11 @@ namespace ConsoleUI
     void showBudgets(const std::vector<BudgetDiagnostics> &list, const std::string &currency);
     void showMoM(const std::string &label, const MoMComparison &m, const std::string &currency);
     void showOutliers(const std::vector<OutlierFlag> &list, const std::string &currency);
-    // debtNet: money moved by debts per payment mode (shown in the "Debts" column).
+    // openDebts: amount still unpaid per payment mode (positive = owed to you, negative = you owe).
+    // owedToMe / iOwe: totals of all open debts, including "track only" ones.
     void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
-                      const std::string &currency, const std::map<std::string, double> &debtNet = {});
+                      const std::string &currency, const std::map<std::string, double> &openDebts = {},
+                      double owedToMe = 0, double iOwe = 0);
     void showDebts(const std::vector<DebtRecord> &debts, const std::vector<DebtPayment> &payments,
                    const std::string &currency, const std::string &today);
     void showDebtPayments(const DebtRecord &debt, const std::vector<DebtPayment> &payments,

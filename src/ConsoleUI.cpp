@@ -307,7 +307,7 @@ namespace ConsoleUI
 
     std::string pickFromList(const std::string &title, const std::vector<std::string> &items,
                              const std::string &hintText, bool allowNew, bool allowSkip,
-                             const std::string &newItemHint)
+                             const std::string &newItemHint, const std::string &skipText)
     {
         std::cout << paint(title, Color::BOLD) << "\n";
         for (std::size_t i = 0; i < items.size(); ++i)
@@ -320,7 +320,7 @@ namespace ConsoleUI
         else
             h += "Type the number of your choice.";
         if (allowSkip)
-            h += " Press Enter to skip.";
+            h += skipText;
 
         while (true)
         {
@@ -414,34 +414,37 @@ namespace ConsoleUI
     }
 
     void showBalances(const std::vector<Analytics::PaymentModeBalance> &modes, double savingsBalance,
-                      const std::string &currency, const std::map<std::string, double> &debtNet)
+                      const std::string &currency, const std::map<std::string, double> &openDebts,
+                      double owedToMe, double iOwe)
     {
         const std::string line(98, '-');
         std::cout << paint("Amounts in " + currency, Color::GRAY) << "\n" << paint(line, Color::GRAY) << "\n"
                   << paint(fit("Payment Mode", 20) + rjust("Income", 13) + rjust("Expense", 13) + rjust("To Savings", 13) +
-                               rjust("From Savings", 13) + rjust("Debts", 13) + rjust("Balance", 13), Color::BOLD)
+                               rjust("From Savings", 13) + rjust("Open Debts", 13) + rjust("Balance", 13), Color::BOLD)
                   << "\n" << paint(line, Color::GRAY) << "\n";
         double total = 0;
         for (const auto &m : modes)
         {
             total += m.balance;
-            double net = 0;
-            bool hasNet = false;
-            for (const auto &kv : debtNet)
+            double open = 0;
+            for (const auto &kv : openDebts)
                 if (kv.first == m.paymentMode)
-                {
-                    net = kv.second;
-                    hasNet = true;
-                }
+                    open = kv.second;
             std::cout << fit(m.paymentMode, 20) << col(m.totalIncome) << col(m.totalExpense)
                       << col(m.savingsDeposited) << col(m.savingsWithdrawn)
-                      << (hasNet ? col(net) : rjust("-", 13))
+                      << (std::fabs(open) > 0.005 ? col(open) : rjust("-", 13))
                       << paint(col(m.balance), m.balance < -0.005 ? Color::RED : Color::GREEN) << "\n";
         }
         std::cout << paint(line, Color::GRAY) << "\n"
                   << fit("All Payment Modes", 20) << std::string(65, ' ') << col(total) << "\n"
                   << fit("Savings Wallet", 20) << std::string(65, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
                   << fit("Total Money", 20) << std::string(65, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
+        if (owedToMe > 0.005 || iOwe > 0.005)
+        {
+            std::cout << paint(line, Color::GRAY) << "\n"
+                      << fit("Owed To Me (Open)", 20) << std::string(65, ' ') << paint(col(owedToMe), Color::GREEN) << "\n"
+                      << fit("I Owe (Open)", 20) << std::string(65, ' ') << paint(col(iOwe), Color::RED) << "\n";
+        }
     }
 
     void showDebts(const std::vector<DebtRecord> &debts, const std::vector<DebtPayment> &payments,

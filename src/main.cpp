@@ -158,16 +158,41 @@ namespace
     void printBalances()
     {
         auto modes = Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes);
-        std::map<std::string, double> net;
+
+        // Real money: debts that moved money in or out of a wallet change its balance.
+        std::map<std::string, double> moved;
         for (const auto &m : debtMovements(debts, debtPayments))
-            net[m.paymentMode] += (m.type == TxnType::INCOME) ? m.amount : -m.amount;
+            moved[m.paymentMode] += (m.type == TxnType::INCOME) ? m.amount : -m.amount;
         for (auto &m : modes)
         {
-            const auto it = net.find(m.paymentMode);
-            if (it != net.end())
+            const auto it = moved.find(m.paymentMode);
+            if (it != moved.end())
                 m.balance += it->second;
         }
-        ui::showBalances(modes, Analytics::computeSavingsBalance(savings), config.currencySymbol, net);
+
+        // Debts that are still unpaid (settled debts disappear from this column).
+        std::map<std::string, double> open;
+        double owedToMe = 0, iOwe = 0;
+        for (const auto &d : debts)
+        {
+            const double left = debtOutstanding(d, debtPayments);
+            if (left <= 0.005)
+                continue;
+            const bool lent = d.direction == DebtDirection::LENT;
+            (lent ? owedToMe : iOwe) += left;
+            if (!d.paymentMode.empty())
+                open[d.paymentMode] += lent ? left : -left;
+        }
+        ui::showBalances(modes, Analytics::computeSavingsBalance(savings), config.currencySymbol, open, owedToMe, iOwe);
+    }
+
+    // Current balance of one wallet, including money moved by debts.
+    double walletBalance(const std::string &mode)
+    {
+        for (const auto &b : Analytics::computeAllPaymentModeBalances(withDebts(txns), savings, config.paymentModes))
+            if (sameText(b.paymentMode, mode))
+                return b.balance;
+        return 0.0;
     }
 
     // ---------------- Loading and saving ----------------
@@ -933,13 +958,18 @@ namespace
     }
 
     // Wallet used for a debt payment. "" = track only (balances are not changed).
-    std::string chooseDebtMode(const std::string &title)
+    // Wallet used for a debt payment. "" = track only (balances are not changed).
+    // defaultMode: pressing Enter picks it (used for repayments, so the money goes back where it came from).
+    std::string chooseDebtMode(const std::string &title, const std::string &defaultMode = "")
     {
         std::vector<std::string> items = config.paymentModes;
         items.push_back(TRACK_ONLY);
-        const std::string pick = ui::pickFromList(title, items,
-                                                  "Pick the wallet the money moved through, so your balances stay correct. Or choose Track Only to just keep a note.",
-                                                  false, false);
+        std::string hintText = "Pick the wallet the money moved through, so your balances stay correct. Or choose Track Only to just keep a note.";
+        if (!defaultMode.empty())
+            hintText += " Press Enter to use " + defaultMode + ".";
+        const std::string pick = ui::pickFromList(title, items, hintText, false, !defaultMode.empty(), "", "");
+        if (pick.empty())
+            return defaultMode;
         return pick == TRACK_ONLY ? "" : pick;
     }
 
@@ -1036,7 +1066,16 @@ namespace
         p.amount = ui::readAmountMax("Amount Paid Back (Or Type All): ", left,
                                      lent ? "How much " + it->person + " gave back. Type all if everything was returned."
                                           : "How much you paid back. Type all to pay the full remaining amount.");
-        p.paymentMode = chooseDebtMode(lent ? "Money Was Received Into" : "Money Was Paid From");
+        p.paymentMode = chooseDebtMode(lent ? "Money Was Received Into" : "Money Was Paid From", it->paymentMode);
+        if (p.paymentMode.empty() && !it->paymentMode.empty())
+        {
+            ui::warning("This debt changed your " + it->paymentMode + " balance when it was added. As Track Only, this repayment will NOT be added back to any wallet.");
+            if (!ui::confirm("Record it as Track Only anyway?"))
+            {
+                ui::warning("The repayment was NOT saved.");
+                return;
+            }
+        }
         p.date = ui::readDate("Date", today(), "The day the money was returned (YYYY-MM-DD). Press Enter for today.");
         p.note = ui::readLine("Note: ", "Optional. You may leave it empty.");
         p.id = nextPaymentId();
@@ -1058,6 +1097,11 @@ namespace
             ui::success("Debt " + it->id + " with " + it->person + " is fully settled.");
         else
             ui::success("Saved " + p.id + ". Still open: " + fmt(remaining));
+        if (p.paymentMode.empty())
+            ui::hint("Track Only: your wallet balances were not changed.");
+        else
+            ui::hint((lent ? fmt(p.amount) + " was added to " : fmt(p.amount) + " was taken from ") + p.paymentMode +
+                     ". " + p.paymentMode + " balance is now " + fmt(walletBalance(p.paymentMode)) + ".");
     }
 
     // Closes the rest of a debt without any money moving (for example, you forgive a friend).
