@@ -376,6 +376,39 @@ namespace
         }
     }
 
+    // Excel (and people) sometimes write dates as 22/12/2026 or 2026/12/22. The program works with
+    // YYYY-MM-DD only, so such dates are converted when the files are loaded (day first, like 22/12/2026).
+    std::string normalizeDate(const std::string &raw)
+    {
+        std::string s = raw;
+        s.erase(0, s.find_first_not_of(" \t"));
+        s.erase(s.find_last_not_of(" \t") + 1 > s.size() ? s.size() : s.find_last_not_of(" \t") + 1);
+        if (s.empty() || DateUtils::isValidDate(s))
+            return s;
+        std::vector<int> parts;
+        std::string cur;
+        for (char ch : s + "/")
+        {
+            if (ch == '/' || ch == '-' || ch == '.')
+            {
+                if (cur.empty() || cur.size() > 4 || cur.find_first_not_of("0123456789") != std::string::npos)
+                    return raw;
+                parts.push_back(std::stoi(cur));
+                cur.clear();
+            }
+            else
+                cur += ch;
+        }
+        if (parts.size() != 3)
+            return raw;
+        int y = parts[0], m = parts[1], d = parts[2];
+        if (parts[0] <= 31 && parts[2] > 31) { d = parts[0]; m = parts[1]; y = parts[2]; }
+        if (y < 100) y += 2000;
+        std::ostringstream o;
+        o << std::setfill('0') << std::setw(4) << y << '-' << std::setw(2) << m << '-' << std::setw(2) << d;
+        return DateUtils::isValidDate(o.str()) ? o.str() : raw;
+    }
+
     void loadAll()
     {
         std::vector<std::string> savedCategories, savedKeywords, savedModes;
@@ -425,6 +458,11 @@ namespace
         loadRows(RULE_FILE, 7, [](const CsvRow &r) {
             rules.push_back({r[0], r[1], r[2], r[3], std::stod(r[4]), std::stoi(r[5]), r[6]});
         });
+
+        for (auto &x : txns) x.date = normalizeDate(x.date);
+        for (auto &x : savings) x.date = normalizeDate(x.date);
+        for (auto &x : debts) { x.date = normalizeDate(x.date); x.dueDate = normalizeDate(x.dueDate); }
+        for (auto &x : debtPayments) x.date = normalizeDate(x.date);
 
         // Old data may use categories or payment modes that are not in the lists yet: add them,
         // and unify spelling so "food" and "Food" count as one.
