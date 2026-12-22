@@ -116,6 +116,11 @@ struct AppConfig {
         "Cash", "Bank/Raast", "Debit Card", "JazzCash", "EasyPaisa",
         "Credit Card", "NayaPay", "SadaPay", "Online Banking", "Cheque"};
 
+    // Payment modes that are really one account (for example a bank account and its debit card).
+    // Every mode in a group shares one balance. The first mode of a group is its main name.
+    std::vector<std::vector<std::string>> linkedGroups = {{"Bank/Raast", "Debit Card"}};
+    bool linksSaved = false;
+
     // NEW: categories grow automatically when the user types a new one.
     std::vector<std::string> categories = {
         "Food", "Transport", "Bills", "Rent", "Shopping", "Health", "Education",
@@ -152,9 +157,15 @@ struct BudgetDiagnostics {
     double monthlyLimit = 0.0;        // NEW: the full monthly limit the user set
     int timelineDays = 0;             // NEW: days of this month that are tracked
     int monthDays = 0;                // NEW: days in the calendar month
+    int elapsedDays = 0;              // days tracked so far (e.g. 20th..22nd = 3)
+    double dailyAllowance = 0.0;      // monthlyLimit / days in month
+    double allowanceToDate = 0.0;     // dailyAllowance * elapsedDays
+    double periodUtilizationPct = 0.0;// spent / limit for the whole tracked period
+    std::string periodStart;          // first tracked day of the month (YYYY-MM-DD)
+    std::string periodEnd;            // last day counted so far (YYYY-MM-DD)
     double spent = 0.0;
     double remaining = 0.0;
-    double utilizationPct = 0.0;
+    double utilizationPct = 0.0;      // spent / allowanceToDate (pace)
     double dailyBurnRate = 0.0;
     double projectedMonthSpend = 0.0;
     double safeToSpendPerDay = 0.0;

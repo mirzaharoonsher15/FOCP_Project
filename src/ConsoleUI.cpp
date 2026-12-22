@@ -22,6 +22,7 @@
 #include <io.h>
 #include <windows.h>
 #else
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -165,6 +166,21 @@ namespace ConsoleUI
     void warning(const std::string &msg) { std::cout << paint("[!] " + msg, Color::YELLOW) << "\n"; }
     void hint(const std::string &msg) { std::cout << paint("  Tip: " + msg, Color::GRAY) << "\n"; }
     void pause() { readLine("\nPress Enter to return to the menu..."); }
+
+    int terminalRows()
+    {
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info))
+            return info.srWindow.Bottom - info.srWindow.Top + 1;
+        return 0;
+#else
+        struct winsize w;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_row > 0)
+            return w.ws_row;
+        return 0;
+#endif
+    }
 
     void clearScreen()
     {
@@ -417,9 +433,9 @@ namespace ConsoleUI
                       const std::string &currency, const std::map<std::string, double> &openDebts,
                       double owedToMe, double iOwe)
     {
-        const std::string line(98, '-');
+        const std::string line(104, '-');
         std::cout << paint("Amounts in " + currency, Color::GRAY) << "\n" << paint(line, Color::GRAY) << "\n"
-                  << paint(fit("Payment Mode", 20) + rjust("Income", 13) + rjust("Expense", 13) + rjust("To Savings", 13) +
+                  << paint(fit("Payment Mode", 26) + rjust("Income", 13) + rjust("Expense", 13) + rjust("To Savings", 13) +
                                rjust("From Savings", 13) + rjust("Open Debts", 13) + rjust("Balance", 13), Color::BOLD)
                   << "\n" << paint(line, Color::GRAY) << "\n";
         double total = 0;
@@ -430,20 +446,20 @@ namespace ConsoleUI
             for (const auto &kv : openDebts)
                 if (kv.first == m.paymentMode)
                     open = kv.second;
-            std::cout << fit(m.paymentMode, 20) << col(m.totalIncome) << col(m.totalExpense)
+            std::cout << fit(m.paymentMode, 26) << col(m.totalIncome) << col(m.totalExpense)
                       << col(m.savingsDeposited) << col(m.savingsWithdrawn)
                       << (std::fabs(open) > 0.005 ? col(open) : rjust("-", 13))
                       << paint(col(m.balance), m.balance < -0.005 ? Color::RED : Color::GREEN) << "\n";
         }
         std::cout << paint(line, Color::GRAY) << "\n"
-                  << fit("All Payment Modes", 20) << std::string(65, ' ') << col(total) << "\n"
-                  << fit("Savings Wallet", 20) << std::string(65, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
-                  << fit("Total Money", 20) << std::string(65, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
+                  << fit("All Payment Modes", 26) << std::string(65, ' ') << col(total) << "\n"
+                  << fit("Savings Wallet", 26) << std::string(65, ' ') << paint(col(savingsBalance), Color::CYAN) << "\n"
+                  << fit("Total Money", 26) << std::string(65, ' ') << paint(col(total + savingsBalance), Color::BOLD) << "\n";
         if (owedToMe > 0.005 || iOwe > 0.005)
         {
             std::cout << paint(line, Color::GRAY) << "\n"
-                      << fit("Owed To Me (Open)", 20) << std::string(65, ' ') << paint(col(owedToMe), Color::GREEN) << "\n"
-                      << fit("I Owe (Open)", 20) << std::string(65, ' ') << paint(col(iOwe), Color::RED) << "\n";
+                      << fit("Owed To Me (Open)", 26) << std::string(65, ' ') << paint(col(owedToMe), Color::GREEN) << "\n"
+                      << fit("I Owe (Open)", 26) << std::string(65, ' ') << paint(col(iOwe), Color::RED) << "\n";
         }
     }
 
@@ -676,7 +692,7 @@ namespace ConsoleUI
             std::cout << "  0. " << zeroLabel << "\n";
     }
 
-    void showTransactions(const std::vector<Transaction> &txns, const std::string &currency)
+    void showTransactions(const std::vector<Transaction> &txns, const std::string &currency, std::size_t firstNumber, std::size_t totalCount)
     {
         if (txns.empty())
         {
@@ -702,7 +718,10 @@ namespace ConsoleUI
                       << paint(amount, isIncome ? Color::GREEN : Color::RED) << "\n";
         }
         std::cout << paint(line, Color::GRAY) << "\n"
-                  << txns.size() << " Record(s)   |   Income: " << paint(money(income, currency), Color::GREEN)
+                  << (totalCount > 0 ? "Showing " + std::to_string(firstNumber) + "-" + std::to_string(firstNumber + txns.size() - 1) +
+                                           " Of " + std::to_string(totalCount)
+                                     : std::to_string(txns.size()) + " Record(s)")
+                  << "   |   Income: " << paint(money(income, currency), Color::GREEN)
                   << "   |   Expense: " << paint(money(expense, currency), Color::RED) << "\n";
     }
 
@@ -736,16 +755,27 @@ namespace ConsoleUI
             pct << std::fixed << std::setprecision(0) << b.utilizationPct << "% "
                 << (over ? "Exceeded" : warn ? "Warning" : "Healthy");
             std::cout << "\n";
-            showBar(b.category, std::min(b.spent, b.limit), b.limit,
+            showBar(b.category, std::min(b.spent, b.allowanceToDate), b.allowanceToDate,
                     paint(pct.str(), over ? Color::RED : warn ? Color::YELLOW : Color::GREEN));
+            if (!b.periodStart.empty())
+                std::cout << "  Period: " << b.periodStart << " To " << b.periodEnd << " (" << b.elapsedDays
+                          << (b.elapsedDays == 1 ? " Day" : " Days") << " So Far)\n";
+            std::cout << "  Used So Far: " << money(b.spent, currency) << " Of " << money(b.allowanceToDate, currency)
+                      << " Allowed (" << money(b.dailyAllowance, currency) << " A Day x " << b.elapsedDays << ")\n";
+            if (b.limit > 0)
+            {
+                std::ostringstream wp;
+                wp << std::fixed << std::setprecision(0) << b.periodUtilizationPct << "%";
+                std::cout << "  Whole Period: " << money(b.spent, currency) << " Of " << money(b.limit, currency)
+                          << " (" << wp.str() << ")\n";
+            }
             if (b.monthDays > 0 && b.timelineDays < b.monthDays)
                 std::cout << paint("  Monthly Budget " + money(b.monthlyLimit, currency) + " counted for " +
                                        std::to_string(b.timelineDays) + " of " + std::to_string(b.monthDays) +
                                        " days (tracking started this month)", Color::GRAY)
                           << "\n";
-            std::cout << "  Spent: " << money(b.spent, currency) << " of " << money(b.limit, currency)
-                      << "\n  Daily Burn Rate: " << money(b.dailyBurnRate, currency)
-                      << "   Projected Month Spend: " << money(b.projectedMonthSpend, currency)
+            std::cout << "  Daily Burn Rate: " << money(b.dailyBurnRate, currency)
+                      << "   Projected Spend: " << money(b.projectedMonthSpend, currency)
                       << "\n  Safe To Spend Per Day: " << money(b.safeToSpendPerDay, currency) << "\n";
             if (b.daysUntilExhaustion >= 0)
                 std::cout << "  Days Until Budget Runs Out: " << b.daysUntilExhaustion << "\n";
@@ -756,8 +786,8 @@ namespace ConsoleUI
     {
         if (!m.hasPreviousData)
         {
-            std::cout << fit(label, 15) << "No data for " << m.previousMonth << " (tracking started later). Spent so far: "
-                      << money(m.currentSpend, currency) << "\n";
+            std::cout << fit(label, 15) << money(m.currentSpend, currency) << "  "
+                      << paint("(No Earlier Month To Compare)", Color::GRAY) << "\n";
             return;
         }
         std::ostringstream change;

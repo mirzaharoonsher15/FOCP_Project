@@ -63,7 +63,11 @@ namespace ConsoleUI
     void showMenu(const std::string &statusLine);
     // Prints a numbered list of choices. zeroLabel adds "0. <label>" at the end (for example "Back").
     void showOptions(const std::vector<std::string> &items, const std::string &zeroLabel = "");
-    void showTransactions(const std::vector<Transaction> &txns, const std::string &currency);
+    // firstNumber/totalCount are only used when a list is shown one page at a time ("Showing 16-30 Of 40").
+    void showTransactions(const std::vector<Transaction> &txns, const std::string &currency,
+                          std::size_t firstNumber = 1, std::size_t totalCount = 0);
+    // Height of the console window in lines (0 when unknown).
+    int terminalRows();
     void showSummary(const Analytics::SummaryStats &s, const std::string &currency);
     void showBar(const std::string &label, double value, double max, const std::string &suffix);
     void showBudgets(const std::vector<BudgetDiagnostics> &list, const std::string &currency);

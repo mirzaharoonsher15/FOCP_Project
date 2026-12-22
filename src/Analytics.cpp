@@ -808,6 +808,21 @@ namespace Analytics
         resolveTimeline(ym, referenceDate, startDate, firstDay, elapsedDays, remainingDays, timelineDays, monthDays);
         diag.timelineDays = timelineDays;
         diag.monthDays = monthDays;
+        diag.elapsedDays = elapsedDays;
+        if (monthDays > 0)
+        {
+            diag.dailyAllowance = budget.monthlyLimit / static_cast<double>(monthDays);
+            diag.allowanceToDate = std::round(diag.dailyAllowance * static_cast<double>(elapsedDays) * 100.0) / 100.0;
+            std::ostringstream ps;
+            ps << std::setfill('0') << std::setw(4) << targetYear << '-' << std::setw(2) << targetMonth << '-'
+               << std::setw(2) << firstDay;
+            diag.periodStart = ps.str();
+            std::ostringstream pe;
+            const int lastCounted = firstDay + (elapsedDays > 0 ? elapsedDays - 1 : 0);
+            pe << std::setfill('0') << std::setw(4) << targetYear << '-' << std::setw(2) << targetMonth << '-'
+               << std::setw(2) << lastCounted;
+            diag.periodEnd = pe.str();
+        }
 
         // Only the tracked part of the month gets a budget: 30000 for a 30-day month,
         // with 17 tracked days, becomes 17000.
@@ -835,7 +850,15 @@ namespace Analytics
         diag.remaining = diag.limit - diag.spent;
         if (diag.limit > 0.0)
         {
-            diag.utilizationPct = (diag.spent / diag.limit) * 100.0;
+            diag.periodUtilizationPct = (diag.spent / diag.limit) * 100.0;
+        }
+        if (diag.allowanceToDate > 0.0)
+        {
+            diag.utilizationPct = (diag.spent / diag.allowanceToDate) * 100.0;
+        }
+        else if (diag.spent > 0.0)
+        {
+            diag.utilizationPct = 100.0;
         }
 
         if (elapsedDays > 0)
@@ -875,15 +898,16 @@ namespace Analytics
             (budget.alertThreshold > 0.0 && budget.alertThreshold <= 1.0)
                 ? budget.alertThreshold
                 : 0.75;
-        if (diag.limit <= 0.0)
+        // Judged on pace: what has been used so far versus what the tracked days allow.
+        if (diag.limit <= 0.0 || diag.allowanceToDate <= 0.0)
         {
             diag.status = (diag.spent > 0.0) ? BudgetStatus::EXCEEDED : BudgetStatus::HEALTHY;
         }
-        else if (diag.spent > diag.limit)
+        else if (diag.spent > diag.allowanceToDate + 0.005)
         {
             diag.status = BudgetStatus::EXCEEDED;
         }
-        else if (diag.spent >= diag.limit * effectiveThreshold)
+        else if (diag.spent >= diag.allowanceToDate * effectiveThreshold)
         {
             diag.status = BudgetStatus::WARNING;
         }

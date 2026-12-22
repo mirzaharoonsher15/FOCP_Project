@@ -86,6 +86,60 @@ namespace
     // false = only the total balance (all modes together) is checked.
     const bool CHECK_EACH_MODE = true;
 
+    // ---------------- Linked payment modes ----------------
+    // Modes in one group are the same account (for example HBL Bank and its Debit Card), so they share
+    // one balance. All balance checks run on "canonical" names: every mode of a group becomes its first mode.
+    std::string canon(const std::string &mode)
+    {
+        for (const auto &g : config.linkedGroups)
+            if (g.size() > 1)
+                for (const auto &x : g)
+                    if (sameText(x, mode))
+                        return g[0];
+        return mode;
+    }
+
+    std::string groupLabel(const std::vector<std::string> &g)
+    {
+        std::string s;
+        for (const auto &x : g)
+            s += (s.empty() ? "" : " = ") + x;
+        return s;
+    }
+
+    // Shows the group name (Bank/Raast = Debit Card) instead of only its main mode in messages.
+    std::string friendly(std::string msg)
+    {
+        for (const auto &g : config.linkedGroups)
+        {
+            if (g.size() < 2)
+                continue;
+            const std::string label = groupLabel(g);
+            std::size_t pos = 0;
+            while ((pos = msg.find(g[0], pos)) != std::string::npos)
+            {
+                if (msg.compare(pos, label.size(), label) == 0) { pos += label.size(); continue; }
+                msg.replace(pos, g[0].size(), label);
+                pos += label.size();
+            }
+        }
+        return msg;
+    }
+
+    Transaction canonT(Transaction t) { t.paymentMode = canon(t.paymentMode); return t; }
+    SavingsEntry canonE(SavingsEntry e) { e.paymentMode = canon(e.paymentMode); return e; }
+    std::vector<Transaction> canonT(std::vector<Transaction> v) { for (auto &t : v) t.paymentMode = canon(t.paymentMode); return v; }
+    std::vector<SavingsEntry> canonE(std::vector<SavingsEntry> v) { for (auto &e : v) e.paymentMode = canon(e.paymentMode); return v; }
+
+    // The payment modes with linked ones merged (one entry per account).
+    std::vector<std::string> modeList()
+    {
+        std::vector<std::string> out;
+        for (const auto &p : config.paymentModes)
+            addUnique(out, canon(p));
+        return out;
+    }
+
     // Last safety net, used after Analytics' own checks. It refuses any change that pushes a wallet
     // below zero. A wallet that is already negative (old data) may stay as it is, but not get worse.
     // Debts that are linked to a wallet move money in or out of it:
@@ -120,7 +174,7 @@ namespace
         std::vector<Transaction> all = real;
         const auto moves = debtMovements(d, p);
         all.insert(all.end(), moves.begin(), moves.end());
-        return all;
+        return canonT(all);
     }
 
     std::vector<Transaction> withDebts(const std::vector<Transaction> &real) { return withDebts(real, debts, debtPayments); }
@@ -132,23 +186,25 @@ namespace
     {
         const auto beforeLedger = withDebts(txns);
         const auto afterLedger = withDebts(newTxns, newDebts, newPays);
+        const auto oldSavings = canonE(savings);
+        const auto nextSavings = canonE(newSavings);
         auto worse = [](double now, double before) { return now < -0.005 && now < before - 0.005; };
         if (CHECK_EACH_MODE)
         {
-            const auto before = Analytics::computeAllPaymentModeBalances(beforeLedger, savings, config.paymentModes);
-            for (const auto &a : Analytics::computeAllPaymentModeBalances(afterLedger, newSavings, config.paymentModes))
+            const auto before = Analytics::computeAllPaymentModeBalances(beforeLedger, oldSavings, modeList());
+            for (const auto &a : Analytics::computeAllPaymentModeBalances(afterLedger, nextSavings, modeList()))
             {
                 double old = 0;
                 for (const auto &b : before)
                     if (sameText(b.paymentMode, a.paymentMode))
                         old = b.balance;
                 if (worse(a.balance, old))
-                    return "Not enough balance in " + a.paymentMode + " (it would become " + fmt(a.balance) + ").";
+                    return friendly("Not enough balance in " + a.paymentMode + " (it would become " + fmt(a.balance) + ").");
             }
         }
         if (worse(Analytics::computeSavingsBalance(newSavings), Analytics::computeSavingsBalance(savings)))
             return "The savings wallet would go below zero.";
-        if (worse(Analytics::computeAvailableBalance(afterLedger, newSavings), Analytics::computeAvailableBalance(beforeLedger, savings)))
+        if (worse(Analytics::computeAvailableBalance(afterLedger, nextSavings), Analytics::computeAvailableBalance(beforeLedger, oldSavings)))
             return "The total balance would go below zero.";
         return "";
     }
@@ -161,12 +217,12 @@ namespace
     // Balance table: real income/expenses, plus a "Debts" column for money moved by debts.
     void printBalances()
     {
-        auto modes = Analytics::computeAllPaymentModeBalances(txns, savings, config.paymentModes);
+        auto modes = Analytics::computeAllPaymentModeBalances(canonT(txns), canonE(savings), modeList());
 
         // Real money: debts that moved money in or out of a wallet change its balance.
         std::map<std::string, double> moved;
         for (const auto &m : debtMovements(debts, debtPayments))
-            moved[m.paymentMode] += (m.type == TxnType::INCOME) ? m.amount : -m.amount;
+            moved[canon(m.paymentMode)] += (m.type == TxnType::INCOME) ? m.amount : -m.amount;
         for (auto &m : modes)
         {
             const auto it = moved.find(m.paymentMode);
@@ -185,16 +241,29 @@ namespace
             const bool lent = d.direction == DebtDirection::LENT;
             (lent ? owedToMe : iOwe) += left;
             if (!d.paymentMode.empty())
-                open[d.paymentMode] += lent ? left : -left;
+                open[canon(d.paymentMode)] += lent ? left : -left;
         }
-        ui::showBalances(modes, Analytics::computeSavingsBalance(savings), config.currencySymbol, open, owedToMe, iOwe);
+        // Linked modes show as one row, named after the whole group.
+        std::map<std::string, double> openByLabel;
+        for (auto &m : modes)
+        {
+            std::string shown = m.paymentMode;
+            for (const auto &g : config.linkedGroups)
+                if (g.size() > 1 && sameText(g[0], m.paymentMode))
+                    shown = groupLabel(g);
+            const auto it = open.find(m.paymentMode);
+            if (it != open.end())
+                openByLabel[shown] = it->second;
+            m.paymentMode = shown;
+        }
+        ui::showBalances(modes, Analytics::computeSavingsBalance(savings), config.currencySymbol, openByLabel, owedToMe, iOwe);
     }
 
     // Current balance of one wallet, including money moved by debts.
     double walletBalance(const std::string &mode)
     {
-        for (const auto &b : Analytics::computeAllPaymentModeBalances(withDebts(txns), savings, config.paymentModes))
-            if (sameText(b.paymentMode, mode))
+        for (const auto &b : Analytics::computeAllPaymentModeBalances(withDebts(txns), canonE(savings), modeList()))
+            if (sameText(b.paymentMode, canon(mode)))
                 return b.balance;
         return 0.0;
     }
@@ -241,6 +310,15 @@ namespace
             d.push_back({"keyword", k});
         for (const auto &p : config.paymentModes)
             d.push_back({"mode", p});
+        d.push_back({"linksSaved", "1"});
+        for (const auto &g : config.linkedGroups)
+        {
+            std::string joined;
+            for (const auto &x : g)
+                joined += (joined.empty() ? "" : "|") + x;
+            if (g.size() > 1)
+                d.push_back({"link", joined});
+        }
         FileManager::saveCsv(CONFIG_FILE, d);
     }
 
@@ -301,6 +379,7 @@ namespace
     void loadAll()
     {
         std::vector<std::string> savedCategories, savedKeywords, savedModes;
+        std::vector<std::vector<std::string>> savedLinks;
         loadRows(CONFIG_FILE, 2, [&](const CsvRow &r) {
             if (r[0] == "currency") config.currencySymbol = r[1];
             else if (r[0] == "pinEnabled") config.pinEnabled = r[1] == "1";
@@ -310,7 +389,19 @@ namespace
             else if (r[0] == "category" && !r[1].empty()) addUnique(savedCategories, r[1]);
             else if (r[0] == "keyword" && !r[1].empty()) addUnique(savedKeywords, r[1]);
             else if (r[0] == "mode" && !r[1].empty() && !sameText(r[1], SAVINGS_WALLET)) addUnique(savedModes, r[1]);
+            else if (r[0] == "linksSaved") config.linksSaved = true;
+            else if (r[0] == "link")
+            {
+                std::vector<std::string> g;
+                std::stringstream ss(r[1]);
+                std::string part;
+                while (std::getline(ss, part, '|'))
+                    if (!part.empty()) addUnique(g, part);
+                if (g.size() > 1) savedLinks.push_back(g);
+            }
         });
+        // Links that were saved before win over the default (even when the saved list is empty).
+        if (config.linksSaved) config.linkedGroups = savedLinks;
         // Empty lists mean "not saved yet": the defaults from models.h are used.
         if (!savedCategories.empty()) config.categories = savedCategories;
         if (!savedKeywords.empty()) config.keywords = savedKeywords;
@@ -490,8 +581,8 @@ namespace
         fillTransaction(t);
         t.txnId = nextTxnId();
 
-        const auto check = Analytics::validateTransactionBalance(withDebts(txns), t, savings, "", CHECK_EACH_MODE);
-        std::string problem = check.allowed ? "" : check.errorMessage;
+        const auto check = Analytics::validateTransactionBalance(withDebts(txns), canonT(t), canonE(savings), "", CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : friendly(check.errorMessage);
         if (problem.empty())
         {
             std::vector<Transaction> trial = txns;
@@ -516,10 +607,73 @@ namespace
         return std::find_if(txns.begin(), txns.end(), [&](const Transaction &t) { return t.txnId == id; });
     }
 
+    // ---------------- Paged transaction lists ----------------
+    // How many table rows fit on the screen (at most 15, fewer on a short window).
+    std::size_t pageSize()
+    {
+        const int rows = ui::terminalRows();
+        if (rows <= 0)
+            return 15;
+        return static_cast<std::size_t>(std::max(5, std::min(15, rows - 12)));
+    }
+
+    // Shows a list one page at a time. It opens on the page with the NEWEST transactions, so the latest
+    // entries are always visible; N / P move to the next / previous page, A shows everything.
+    void browseTransactions(const std::vector<Transaction> &list)
+    {
+        const std::size_t size = pageSize();
+        if (list.size() <= size)
+        {
+            ui::showTransactions(list, config.currencySymbol);
+            return;
+        }
+        const std::size_t pages = (list.size() + size - 1) / size;
+        const bool oldestFirst = config.defaultSort == SortField::DATE_ASC;
+        std::size_t page = oldestFirst ? pages : 1; // page numbers start at 1
+        while (true)
+        {
+            const std::size_t from = (page - 1) * size;
+            const std::size_t to = std::min(list.size(), from + size);
+            ui::clearScreen();
+            ui::header("Transactions");
+            ui::showTransactions(std::vector<Transaction>(list.begin() + static_cast<long>(from), list.begin() + static_cast<long>(to)),
+                                 config.currencySymbol, from + 1, list.size());
+            std::cout << "Page " << page << " Of " << pages << "\n";
+            const std::string in = lower(ui::readLine("[N] Next  [P] Previous  [A] All  [Enter] Back: ",
+                                                       "N shows the next page, P the previous one, A prints every transaction."));
+            if (in == "n" && page < pages)
+                ++page;
+            else if (in == "p" && page > 1)
+                --page;
+            else if (in == "a")
+            {
+                ui::showTransactions(list, config.currencySymbol);
+                return;
+            }
+            else if (in.empty())
+                return;
+        }
+    }
+
+    // The newest transactions (used before the user types an ID to edit or delete).
+    void showNewest()
+    {
+        const auto all = Analytics::getSortedTransactions(txns, SortField::DATE_DESC);
+        const std::size_t size = pageSize();
+        if (all.size() <= size)
+        {
+            ui::showTransactions(all, config.currencySymbol);
+            return;
+        }
+        ui::showTransactions(std::vector<Transaction>(all.begin(), all.begin() + static_cast<long>(size)),
+                             config.currencySymbol, 1, all.size());
+        ui::hint("Only the newest " + std::to_string(size) + " are shown. You can type the ID of any transaction, or use 'View Transactions' to see older ones.");
+    }
+
     void editTransaction()
     {
         ui::header("Edit Transaction");
-        ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+        showNewest();
         std::string id = ui::readLine("Transaction ID (Enter to cancel): ",
                                       "Copy the ID from the first column of the table, for example T0003. You will be asked every field again.");
         if (id.empty())
@@ -534,8 +688,8 @@ namespace
         Transaction changed = *it;
         fillTransaction(changed);
 
-        const auto check = Analytics::validateTransactionBalance(withDebts(txns), changed, savings, id, CHECK_EACH_MODE);
-        std::string problem = check.allowed ? "" : check.errorMessage;
+        const auto check = Analytics::validateTransactionBalance(withDebts(txns), canonT(changed), canonE(savings), id, CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : friendly(check.errorMessage);
         if (problem.empty())
         {
             std::vector<Transaction> trial = txns;
@@ -558,7 +712,7 @@ namespace
     void deleteTransactions()
     {
         ui::header("Delete Transactions");
-        ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol);
+        showNewest();
         if (txns.empty())
             return;
         ui::showOptions({"Delete Selected IDs", "Delete By Category", "Delete By Date Range", "Delete By Payment Mode"}, "Back");
@@ -622,10 +776,10 @@ namespace
         std::string problem;
         for (const auto &d : doomed)
         {
-            const auto check = Analytics::validateTransactionDeletion(withDebts(work), d.txnId, savings, CHECK_EACH_MODE);
+            const auto check = Analytics::validateTransactionDeletion(withDebts(work), d.txnId, canonE(savings), CHECK_EACH_MODE);
             if (!check.allowed)
             {
-                problem = check.errorMessage;
+                problem = friendly(check.errorMessage);
                 break;
             }
             work.erase(std::remove_if(work.begin(), work.end(), [&](const Transaction &t) { return t.txnId == d.txnId; }), work.end());
@@ -747,8 +901,8 @@ namespace
         e.time = DateUtils::getCurrentTime();
         e.id = nextSavingsId();
 
-        const auto check = Analytics::validateSavingsTransfer(withDebts(txns), savings, e, CHECK_EACH_MODE);
-        std::string problem = check.allowed ? "" : check.errorMessage;
+        const auto check = Analytics::validateSavingsTransfer(withDebts(txns), canonE(savings), canonE(e), CHECK_EACH_MODE);
+        std::string problem = check.allowed ? "" : friendly(check.errorMessage);
         if (problem.empty())
         {
             std::vector<SavingsEntry> trial = savings;
@@ -782,7 +936,7 @@ namespace
             f.startDate = ui::readDate("From", thisMonth() + "-01", "First day to include (YYYY-MM-DD).");
             f.endDate = ui::readDate("To", today(), "Last day to include (YYYY-MM-DD). This day is included.");
         }
-        ui::showTransactions(Analytics::filterTransactions(txns, f), config.currencySymbol);
+        browseTransactions(Analytics::filterTransactions(txns, f));
     }
 
     // ---------------- Reports ----------------
@@ -807,8 +961,8 @@ namespace
         ui::header("Budgets");
         const std::string start = trackingStart();
         if (!start.empty() && start.substr(0, 7) == thisMonth() && start.substr(8, 2) != "01")
-            ui::hint("Your first transaction was on " + start + ", so budgets for this month are counted from that day "
-                     "(the monthly limit is scaled to the days that are left).");
+            ui::hint("Your first transaction was on " + start + ", so this month is counted from that day. Each day adds "
+                     "(monthly limit / days in the month) to your allowance, and the bar shows what you used out of the allowance so far.");
         ui::showBudgets(Analytics::computeAllBudgetDiagnostics(txns, budgets, thisMonth(), "", start), config.currencySymbol);
         if (!ui::confirm("Set or change a budget?", "A budget is the most you plan to spend on one category in a month."))
             return;
@@ -842,7 +996,7 @@ namespace
             dueDate << month << '-' << std::setw(2) << std::setfill('0') << due;
             const Transaction t{nextTxnId(), dueDate.str(), DateUtils::getCurrentTime(), TxnType::EXPENSE,
                                 r.category, r.paymentMode, "recurring", r.title, r.amount};
-            const auto check = Analytics::validateTransactionBalance(withDebts(txns), t, savings, "", CHECK_EACH_MODE);
+            const auto check = Analytics::validateTransactionBalance(withDebts(txns), canonT(t), canonE(savings), "", CHECK_EACH_MODE);
             std::vector<Transaction> trial = txns;
             trial.push_back(t);
             if (!check.allowed || !walletProblem(trial, savings).empty())
@@ -1269,6 +1423,97 @@ namespace
 
     // Add or remove entries of a list (categories, keywords, payment modes).
     // usage() tells how many records use a name; names that are in use cannot be removed.
+    // Balance of every payment mode under a given set of links (linked modes share one balance).
+    std::map<std::string, double> balancesUnder(const std::vector<std::vector<std::string>> &groups)
+    {
+        const auto saved = config.linkedGroups;
+        config.linkedGroups = groups;
+        std::map<std::string, double> out;
+        const auto bal = Analytics::computeAllPaymentModeBalances(withDebts(txns), canonE(savings), modeList());
+        for (const auto &p : config.paymentModes)
+            for (const auto &b : bal)
+                if (sameText(b.paymentMode, canon(p)))
+                    out[p] = b.balance;
+        config.linkedGroups = saved;
+        return out;
+    }
+
+    // Add or remove links between payment modes that are really one account.
+    void linkSettings()
+    {
+        while (true)
+        {
+            ui::header("Linked Payment Modes");
+            ui::hint("Linked modes are one account (for example HBL Bank and its Debit Card). They always show and use the same balance.");
+            if (config.linkedGroups.empty())
+                std::cout << "  No links.\n";
+            for (std::size_t i = 0; i < config.linkedGroups.size(); ++i)
+                std::cout << "  " << i + 1 << ". " << groupLabel(config.linkedGroups[i]) << "\n";
+            ui::showOptions({"Link Two Payment Modes", "Remove A Link"}, "Back");
+            const int choice = ui::readInt("Choice: ", 0, 2, "Link two modes that share one account, or remove an existing link.");
+            if (choice == 0)
+                return;
+            auto groups = config.linkedGroups;
+            if (choice == 1)
+            {
+                const std::string a = ui::pickFromList("First Payment Mode", config.paymentModes, "", false, false);
+                const std::string b = ui::pickFromList("Second Payment Mode", config.paymentModes, "", false, false);
+                if (a.empty() || b.empty() || sameText(a, b))
+                {
+                    ui::error("Pick two different payment modes.");
+                    continue;
+                }
+                // Merge with any group that already holds one of them.
+                std::vector<std::string> merged{a, b};
+                for (auto it = groups.begin(); it != groups.end();)
+                {
+                    bool hit = false;
+                    for (const auto &x : *it)
+                        hit = hit || sameText(x, a) || sameText(x, b);
+                    if (hit)
+                    {
+                        for (const auto &x : *it) addUnique(merged, x);
+                        it = groups.erase(it);
+                    }
+                    else
+                        ++it;
+                }
+                groups.push_back(merged);
+            }
+            else
+            {
+                if (groups.empty())
+                {
+                    ui::warning("There are no links to remove.");
+                    continue;
+                }
+                const int n = ui::readInt("Link number to remove: ", 1, static_cast<int>(groups.size()), "Type the number from the list above.");
+                groups.erase(groups.begin() + (n - 1));
+            }
+
+            // A change must not push any wallet below zero.
+            const auto before = balancesUnder(config.linkedGroups);
+            const auto after = balancesUnder(groups);
+            std::string problem;
+            for (const auto &kv : after)
+            {
+                const double old = before.count(kv.first) ? before.at(kv.first) : 0.0;
+                if (kv.second < -0.005 && kv.second < old - 0.005)
+                    problem = kv.first + " would have " + fmt(kv.second) + " after this change.";
+            }
+            if (!problem.empty())
+            {
+                ui::error(problem);
+                ui::warning("Nothing was changed, because a balance would go negative.");
+                continue;
+            }
+            config.linkedGroups = groups;
+            config.linksSaved = true;
+            saveConfig();
+            ui::success("Links updated.");
+        }
+    }
+
     void manageList(const std::string &title, std::vector<std::string> &list,
                     const std::function<int(const std::string &)> &usage,
                     const std::function<std::string(const std::string &)> &validate)
@@ -1302,7 +1547,10 @@ namespace
             {
                 const int n = ui::readInt("Number to remove: ", 1, static_cast<int>(list.size()), "Type the number shown at the start of the line.");
                 const int used = usage(list[n - 1]);
-                if (used > 0)
+                const std::string blocked = validate(list[n - 1]);
+                if (!blocked.empty())
+                    ui::error(blocked);
+                else if (used > 0)
                     ui::error("'" + list[n - 1] + "' is used by " + std::to_string(used) + " record(s), so it cannot be removed.");
                 else
                 {
@@ -1318,8 +1566,8 @@ namespace
     {
         ui::header("Settings");
         ui::showOptions({"Set PIN", "Disable PIN", "Currency", "Default Sort", "Back Up Transactions Now",
-                         "Manage Categories", "Manage Keywords", "Manage Payment Modes"}, "Back");
-        const int choice = ui::readInt("Choice: ", 0, 8, "Type the number of the setting you want to change.");
+                         "Manage Categories", "Manage Keywords", "Manage Payment Modes", "Linked Payment Modes"}, "Back");
+        const int choice = ui::readInt("Choice: ", 0, 9, "Type the number of the setting you want to change.");
         if (choice == 1)
         {
             const std::string pin = ui::readPin("New PIN (4-8 digits): ", "Digits only. You will need this PIN every time the program starts.");
@@ -1366,6 +1614,11 @@ namespace
                        [](const std::string &) { return std::string(); });
             return;
         }
+        else if (choice == 9)
+        {
+            linkSettings();
+            return;
+        }
         else if (choice == 8)
         {
             manageList("Payment Modes", config.paymentModes,
@@ -1379,8 +1632,12 @@ namespace
                            return n;
                        },
                        [](const std::string &name) {
-                           return sameText(name, SAVINGS_WALLET) ? std::string("'Savings' is reserved for the savings wallet.")
-                                                                 : std::string();
+                           if (sameText(name, SAVINGS_WALLET))
+                               return std::string("'Savings' is reserved for the savings wallet.");
+                           if (canon(name) != name || std::any_of(config.linkedGroups.begin(), config.linkedGroups.end(),
+                                   [&](const std::vector<std::string> &g) { return g.size() > 1 && sameText(g[0], name); }))
+                               return std::string("This mode is linked to another one. Remove the link first (Settings > Linked Payment Modes).");
+                           return std::string();
                        });
             return;
         }
@@ -1407,7 +1664,7 @@ namespace
     std::string statusLine()
     {
         return "Today " + today() + "   |   " + std::to_string(txns.size()) + " Records   |   Balance " +
-               fmt(Analytics::computeAvailableBalance(withDebts(txns), savings)) + "   |   Savings " +
+               fmt(Analytics::computeAvailableBalance(withDebts(txns), canonE(savings))) + "   |   Savings " +
                fmt(Analytics::computeSavingsBalance(savings));
     }
 
@@ -1471,11 +1728,13 @@ int main(int argc, char *argv[])
     {
         ui::showMenu(statusLine());
         const int choice = ui::readInt("Choice: ", 0, 16, "Type the number of what you want to do. 0 closes the program.");
+        if (choice != 0)
+            ui::clearScreen(); // every screen starts at the top, so tables are never cut off
         switch (choice)
         {
         case 0: return 0;
         case 1: addTransaction(); break;
-        case 2: ui::showTransactions(Analytics::getSortedTransactions(txns, config.defaultSort), config.currencySymbol); break;
+        case 2: browseTransactions(Analytics::getSortedTransactions(txns, config.defaultSort)); break;
         case 3: search(); break;
         case 4: editTransaction(); break;
         case 5: deleteTransactions(); break;
@@ -1488,9 +1747,8 @@ int main(int argc, char *argv[])
                 const std::string start = trackingStart();
                 const auto overall = Analytics::computeMoMComparison(txns, thisMonth(), "", "", start);
                 ui::showMoM("All Expenses", overall, config.currencySymbol);
-                if (overall.hasPreviousData)
-                    for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth(), "", start))
-                        ui::showMoM(c.category, c.comparison, config.currencySymbol);
+                for (const auto &c : Analytics::computeCategoryMoMComparisons(txns, thisMonth(), "", start))
+                    ui::showMoM(c.category, c.comparison, config.currencySymbol);
             }
             break;
         case 9:
