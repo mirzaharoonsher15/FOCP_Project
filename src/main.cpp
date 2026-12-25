@@ -4,6 +4,7 @@
 #include "FileManager.h"
 #include "models.h"
 
+#include <cmath>
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -1423,6 +1424,130 @@ namespace
         ui::success("Deleted " + id + ".");
     }
 
+    // You paid the whole bill, friends owe you their shares. Only YOUR share is recorded as an expense;
+    // every friend's share becomes a "They Owe Me" debt from the same wallet, so nothing is counted twice.
+    void splitBill()
+    {
+        ui::header("Split A Bill");
+        ui::hint("Use this when you paid for everyone. Only your share counts as your expense; the rest is tracked until your friends pay you back.");
+        const double total = ui::readAmount("Total Bill You Paid: ", "The full amount you paid for everyone.");
+        const std::string category = chooseCategory();
+        const std::string mode = chooseMode("Paid From");
+        const std::string date = ui::readDate("Date", today(), "The day you paid (YYYY-MM-DD). Press Enter for today.");
+        const std::string what = ui::readLine("Description: ", "For example: Pizza. You may leave it empty.");
+
+        const int friends = ui::readInt("How many friends shared it (not counting you): ", 1, 20,
+                                        "If 5 people ate and you are one of them, type 4.");
+        std::vector<std::string> names;
+        while (static_cast<int>(names.size()) < friends)
+        {
+            std::cout << "\nFriend " << names.size() + 1 << " of " << friends << "\n";
+            const std::string name = choosePerson();
+            bool repeated = false;
+            for (const auto &n : names)
+                repeated = repeated || sameText(n, name);
+            if (repeated)
+                ui::error(name + " is already on this bill.");
+            else
+                names.push_back(name);
+        }
+
+        ui::showOptions({"Split Equally", "Type Each Friend's Share"});
+        const bool equal = ui::readInt("Choice: ", 1, 2, "Equal split divides the bill between you and your friends.") == 1;
+        const long long totalPaisa = std::llround(total * 100.0);
+        long long leftPaisa = totalPaisa;
+        std::vector<double> shares;
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            long long share = totalPaisa / (friends + 1);
+            if (!equal)
+            {
+                if (leftPaisa <= 0)
+                    break;
+                share = std::llround(ui::readAmountMax(names[i] + "'s Share: ", static_cast<double>(leftPaisa) / 100.0,
+                                                       "What this friend owes you.") * 100.0);
+            }
+            shares.push_back(static_cast<double>(share) / 100.0);
+            leftPaisa -= share;
+        }
+        if (shares.size() != names.size() || (equal && !shares.empty() && shares[0] <= 0.0))
+        {
+            ui::warning("The shares do not fit into the total, so nothing was saved.");
+            return;
+        }
+        const double mine = static_cast<double>(leftPaisa) / 100.0; // also takes any leftover paisa
+
+        std::cout << "\nYour Share: " << fmt(mine) << "\n";
+        for (std::size_t i = 0; i < names.size(); ++i)
+            std::cout << names[i] << " Owes You: " << fmt(shares[i]) << "\n";
+        if (!ui::confirm("Save this bill?"))
+            return;
+
+        std::vector<Transaction> newTxns = txns;
+        if (mine > 0.005)
+        {
+            Transaction own;
+            own.txnId = nextTxnId();
+            own.date = date;
+            own.time = DateUtils::getCurrentTime();
+            own.type = TxnType::EXPENSE;
+            own.category = category;
+            own.paymentMode = mode;
+            own.description = what.empty() ? "My share of a split bill" : what + " (my share)";
+            newTxns.push_back(own);
+            newTxns.back().amount = mine;
+        }
+        const std::vector<DebtRecord> oldDebts = debts;
+        std::vector<DebtRecord> newDebts = debts;
+        std::vector<std::string> newIds;
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            DebtRecord d;
+            d.direction = DebtDirection::LENT;
+            d.person = names[i];
+            d.amount = shares[i];
+            d.paymentMode = mode;
+            d.date = date;
+            d.note = what.empty() ? "Split bill" : "Split: " + what;
+            debts = newDebts; // so that each new debt gets the next free ID
+            d.id = nextDebtId();
+            newDebts.push_back(d);
+            newIds.push_back(d.id);
+        }
+        debts = oldDebts;
+
+        const std::string problem = walletProblem(newTxns, savings, newDebts, debtPayments);
+        if (!problem.empty())
+        {
+            ui::error(problem);
+            ui::warning("The bill was NOT saved.");
+            return;
+        }
+        remember("split bill");
+        txns = newTxns;
+        debts = newDebts;
+        saveTxns();
+        saveDebts();
+        ui::success("Bill saved. Your expense: " + fmt(mine));
+
+        // Some friends may have paid on the spot.
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            if (!ui::confirm("Has " + names[i] + " already paid you " + fmt(shares[i]) + "?"))
+                continue;
+            DebtPayment p;
+            p.debtId = newIds[i];
+            p.amount = shares[i];
+            p.paymentMode = chooseMode("Where Did You Receive It");
+            p.date = date;
+            p.id = nextPaymentId();
+            debtPayments.push_back(p);
+            saveDebts();
+            ui::success(names[i] + " is settled. " + fmt(p.amount) + " added to " + p.paymentMode + ".");
+        }
+        ui::hint("When someone pays later, use Debts > Record Repayment and pick where you received the money.");
+    }
+
     void debtMenu()
     {
         ui::header("Debts");
@@ -1430,8 +1555,9 @@ namespace
         ui::showDebts(openDebts(), debtPayments, config.currencySymbol, today());
         std::cout << "\n";
         ui::showOptions({"Add Debt", "Record Repayment", "View All Debts (Including Settled)", "Repayment History",
-                         "Write Off Remaining Amount", "Clear Settled Debts", "Delete Debt"}, "Back");
-        switch (ui::readInt("Choice: ", 0, 7, "Type the number of what you want to do."))
+                         "Write Off Remaining Amount", "Clear Settled Debts", "Delete Debt",
+                         "Split A Bill (I Paid For Everyone)"}, "Back");
+        switch (ui::readInt("Choice: ", 0, 8, "Type the number of what you want to do."))
         {
         case 1: addDebt(); break;
         case 2: recordRepayment(); break;
@@ -1440,6 +1566,7 @@ namespace
         case 5: writeOffDebt(); break;
         case 6: clearSettledDebts(); break;
         case 7: deleteDebt(); break;
+        case 8: splitBill(); break;
         default: break;
         }
     }
